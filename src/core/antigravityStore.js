@@ -1,0 +1,641 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const zlib = require('node:zlib');
+const crypto = require('node:crypto');
+const { sha256Buffer } = require('./crypto');
+const {
+  rewriteConversationDbPaths,
+  rewriteBrainTextFiles,
+  rewriteSummaryRecordsInPlace,
+  createAntigravityPathTransformer,
+} = require('./pathRewriter');
+
+let DatabaseSync = null;
+try {
+  ({ DatabaseSync } = require('node:sqlite'));
+} catch {
+  DatabaseSync = null;
+}
+
+const DEFAULT_DATA_DIR = path.join(os.homedir(), '.gemini', 'antigravity');
+
+function getDefaultDataDir() {
+  return DEFAULT_DATA_DIR;
+}
+
+function safeStat(filePath) {
+  try {
+    return fs.statSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+function collectFilesRecursive(rootDir, opts = {}) {
+  const { skipLogs = true, maxFileBytes = 50 * 1024 * 1024 } = opts;
+  const results = [];
+  if (!fs.existsSync(rootDir)) return results;
+
+  function walk(dir) {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      const relPath = path.relative(rootDir, fullPath).replace(/\\/g, '/');
+      if (
+        skipLogs &&
+        relPath.startsWith('.system_generated/logs/') &&
+        !relPath.startsWith('.system_generated/logs/media/') &&
+        (relPath.endsWith('.jsonl') || relPath.startsWith('.system_generated/logs/chunks/'))
+      ) {
+        continue;
+      }
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile()) {
+        const st = safeStat(fullPath);
+        if (st && st.size <= maxFileBytes) {
+          results.push({ relPath, fullPath, size: st.size, mtimeMs: st.mtimeMs });
+        }
+      }
+    }
+  }
+
+  walk(rootDir);
+  results.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  return results;
+}
+
+function computeBrainDigest(files) {
+  if (!files || files.length === 0) return '';
+  const hash = crypto.createHash('sha256');
+  for (const f of files) {
+    hash.update(`${f.relPath}:${f.size}:${Math.floor(f.mtimeMs / 1000)}\n`);
+  }
+  return hash.digest('hex').slice(0, 16);
+}
+
+/**
+ * Read conversation_summaries.db rows as a Map<conversationId, summaryMeta>.
+ */
+function readSummariesMap(dataDir) {
+  const map = new Map();
+  if (!DatabaseSync) return map;
+  const dbPath = path.join(dataDir, 'conversation_summaries.db');
+  if (!fs.existsSync(dbPath)) return map;
+
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, readBigInts: true });
+    db.exec('PRAGMA busy_timeout = 3000;');
+    const rows = db
+      .prepare(
+        `SELECT conversation_id, title, preview, step_count, last_modified_time,
+                workspace_uris, status, source, project_id, agent_name,
+                parent_conversation_id, nesting_depth, last_user_input_time, group_id
+         FROM conversation_summaries`
+      )
+      .all();
+
+    for (const row of rows) {
+      const lastModMs = row.last_modified_time ? Date.parse(String(row.last_modified_time)) : 0;
+      map.set(String(row.conversation_id), {
+        title: String(row.title || ''),
+        preview: String(row.preview || ''),
+        stepCount: Number(row.step_count || 0),
+        lastModifiedTime: row.last_modified_time ? String(row.last_modified_time) : '',
+        lastModifiedMs: Number.isNaN(lastModMs) ? 0 : lastModMs,
+        workspaceUris: String(row.workspace_uris || ''),
+        status: String(row.status || ''),
+        source: String(row.source || ''),
+        projectId: String(row.project_id || ''),
+        agentName: String(row.agent_name || ''),
+        parentConversationId: String(row.parent_conversation_id || ''),
+        groupId: String(row.group_id || ''),
+      });
+    }
+  } catch {
+    // Summary DB may not exist or may be temporarily locked; fall back to file scanning
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+  return map;
+}
+
+/**
+ * Scan all conversations in an Antigravity data directory and return a manifest array.
+ */
+function scanConversations(dataDir = DEFAULT_DATA_DIR, options = {}) {
+  const { includeBrain = true, skipLogs = true } = options;
+  const summaries = readSummariesMap(dataDir);
+
+  const convDir = path.join(dataDir, 'conversations');
+  const annDir = path.join(dataDir, 'annotations');
+  const brainDir = path.join(dataDir, 'brain');
+
+  const ids = new Set();
+
+  if (fs.existsSync(convDir)) {
+    for (const name of fs.readdirSync(convDir)) {
+      if (name.endsWith('.db')) {
+        ids.add(name.slice(0, -3));
+      }
+    }
+  }
+
+  if (fs.existsSync(annDir)) {
+    for (const name of fs.readdirSync(annDir)) {
+      if (name.endsWith('.pbtxt')) {
+        ids.add(name.slice(0, -6));
+      }
+    }
+  }
+
+  for (const id of summaries.keys()) {
+    // Only include summary entries that actually have local data files
+    const hasDb = fs.existsSync(path.join(convDir, `${id}.db`));
+    const hasAnn = fs.existsSync(path.join(annDir, `${id}.pbtxt`));
+    if (hasDb || hasAnn) {
+      ids.add(id);
+    }
+  }
+
+  const manifest = [];
+
+  for (const id of ids) {
+    const dbPath = path.join(convDir, `${id}.db`);
+    const walPath = path.join(convDir, `${id}.db-wal`);
+    const annPath = path.join(annDir, `${id}.pbtxt`);
+    const convBrainDir = path.join(brainDir, id);
+
+    const dbStat = safeStat(dbPath);
+    const walStat = safeStat(walPath);
+    const annStat = safeStat(annPath);
+    const brainFiles = includeBrain ? collectFilesRecursive(convBrainDir, { skipLogs }) : [];
+
+    const dbSize = (dbStat ? dbStat.size : 0) + (walStat ? walStat.size : 0);
+    const annBuf = annStat ? fs.readFileSync(annPath) : null;
+    const annotationHash = annBuf ? sha256Buffer(annBuf).slice(0, 16) : '';
+    const brainSize = brainFiles.reduce((acc, f) => acc + f.size, 0);
+    const brainDigest = computeBrainDigest(brainFiles);
+
+    const summary = summaries.get(id) || null;
+    const fileMtimeMs = Math.max(
+      dbStat ? dbStat.mtimeMs : 0,
+      walStat ? walStat.mtimeMs : 0,
+      annStat ? annStat.mtimeMs : 0,
+      ...brainFiles.map((f) => f.mtimeMs)
+    );
+
+    const lastModifiedMs = Math.max(summary ? summary.lastModifiedMs : 0, Math.floor(fileMtimeMs));
+    const stepCount = summary ? summary.stepCount : 0;
+
+    // Fast deterministic content hash for quick diffing
+    const contentHash = crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          id,
+          dbSize,
+          stepCount,
+          annotationHash,
+          brainDigest,
+          lastModSec: Math.floor(lastModifiedMs / 1000),
+        })
+      )
+      .digest('hex')
+      .slice(0, 24);
+
+    manifest.push({
+      conversationId: id,
+      title: (summary && summary.title) || `对话 ${id.slice(0, 8)}`,
+      preview: (summary && summary.preview) || '',
+      stepCount,
+      lastModifiedMs,
+      lastModifiedTime: (summary && summary.lastModifiedTime) || new Date(lastModifiedMs || Date.now()).toISOString(),
+      dbSize,
+      annotationHash,
+      brainFileCount: brainFiles.length,
+      brainSize,
+      brainDigest,
+      totalSize: dbSize + (annStat ? annStat.size : 0) + brainSize,
+      contentHash,
+      hasDb: Boolean(dbStat),
+      hasAnnotation: Boolean(annStat),
+      hasSummary: Boolean(summary),
+    });
+  }
+
+  manifest.sort((a, b) => (b.lastModifiedMs || 0) - (a.lastModifiedMs || 0));
+  return manifest;
+}
+
+/**
+ * Safely snapshot a SQLite DB (handles live WAL files cleanly via VACUUM INTO).
+ */
+function snapshotSqliteDb(dbPath) {
+  if (!fs.existsSync(dbPath)) return null;
+
+  if (DatabaseSync) {
+    const tmpFile = path.join(os.tmpdir(), `agy-snap-${crypto.randomUUID()}.db`);
+    let db;
+    try {
+      db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA busy_timeout = 4000;');
+      const escaped = tmpFile.replace(/'/g, "''");
+      db.exec(`VACUUM INTO '${escaped}';`);
+      db.close();
+      db = null;
+      const buf = fs.readFileSync(tmpFile);
+      try {
+        fs.unlinkSync(tmpFile);
+      } catch {}
+      return buf;
+    } catch {
+      if (db) {
+        try {
+          db.close();
+        } catch {}
+      }
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch {}
+    }
+  }
+
+  // Fallback: direct read
+  return fs.readFileSync(dbPath);
+}
+
+function serializeSqliteValue(val) {
+  if (val === null || val === undefined) return { t: 'null', v: null };
+  if (typeof val === 'bigint') return { t: 'bigint', v: val.toString() };
+  if (val instanceof Uint8Array || Buffer.isBuffer(val)) {
+    return { t: 'blob', v: Buffer.from(val).toString('base64') };
+  }
+  return { t: typeof val, v: val };
+}
+
+function deserializeSqliteValue(cell) {
+  if (!cell || cell.t === 'null') return null;
+  if (cell.t === 'bigint') return BigInt(cell.v);
+  if (cell.t === 'blob') return Buffer.from(cell.v, 'base64');
+  return cell.v;
+}
+
+function serializeRow(row) {
+  if (!row) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(row)) {
+    out[k] = serializeSqliteValue(v);
+  }
+  return out;
+}
+
+function extractSummaryRecords(dataDir, conversationId) {
+  if (!DatabaseSync) return null;
+  const dbPath = path.join(dataDir, 'conversation_summaries.db');
+  if (!fs.existsSync(dbPath)) return null;
+
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, readBigInts: true });
+    db.exec('PRAGMA busy_timeout = 3000;');
+
+    const summaryRow = db
+      .prepare('SELECT * FROM conversation_summaries WHERE conversation_id = ?')
+      .get(conversationId);
+
+    let parentRow = null;
+    try {
+      parentRow = db
+        .prepare('SELECT * FROM conversation_parents WHERE conversation_id = ?')
+        .get(conversationId);
+    } catch {}
+
+    let ftsRows = [];
+    try {
+      ftsRows = db
+        .prepare('SELECT * FROM conversations_fts WHERE conversation_id = ?')
+        .all(conversationId);
+    } catch {}
+
+    return {
+      summary: serializeRow(summaryRow),
+      parent: serializeRow(parentRow),
+      fts: ftsRows.map(serializeRow),
+    };
+  } catch {
+    return null;
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+}
+
+/**
+ * Export a single conversation into a compressed gzip Buffer bundle.
+ */
+function exportConversationBundle(dataDir, conversationId, options = {}) {
+  const { includeBrain = true, skipLogs = true } = options;
+
+  const dbPath = path.join(dataDir, 'conversations', `${conversationId}.db`);
+  const annPath = path.join(dataDir, 'annotations', `${conversationId}.pbtxt`);
+  const convBrainDir = path.join(dataDir, 'brain', conversationId);
+
+  const dbStat = safeStat(dbPath);
+  const annStat = safeStat(annPath);
+  const dbBuf = snapshotSqliteDb(dbPath);
+  const annBuf = fs.existsSync(annPath) ? fs.readFileSync(annPath) : null;
+  const brainFiles = includeBrain ? collectFilesRecursive(convBrainDir, { skipLogs }) : [];
+
+  const brainPayload = brainFiles.map((f) => ({
+    relPath: f.relPath,
+    mtimeMs: f.mtimeMs,
+    dataB64: fs.readFileSync(f.fullPath).toString('base64'),
+  }));
+
+  const summaryRecords = extractSummaryRecords(dataDir, conversationId);
+
+  const bundleObj = {
+    version: 1,
+    conversationId,
+    sourceDataDir: path.resolve(dataDir),
+    exportedAt: Date.now(),
+    dbMtimeMs: dbStat ? dbStat.mtimeMs : null,
+    annMtimeMs: annStat ? annStat.mtimeMs : null,
+    dbB64: dbBuf ? dbBuf.toString('base64') : null,
+    dbSha256: dbBuf ? sha256Buffer(dbBuf) : null,
+    annotationB64: annBuf ? annBuf.toString('base64') : null,
+    brainFiles: brainPayload,
+    summaryRecords,
+  };
+
+  const jsonBuf = Buffer.from(JSON.stringify(bundleObj), 'utf8');
+  return zlib.gzipSync(jsonBuf, { level: 6 });
+}
+
+function backupExistingConversation(dataDir, conversationId) {
+  const backupRoot = path.join(dataDir, '.sync_backups');
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const targetDir = path.join(backupRoot, `${stamp}_${conversationId.slice(0, 8)}`);
+
+  const dbPath = path.join(dataDir, 'conversations', `${conversationId}.db`);
+  const annPath = path.join(dataDir, 'annotations', `${conversationId}.pbtxt`);
+
+  let backedUp = false;
+  if (fs.existsSync(dbPath)) {
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.copyFileSync(dbPath, path.join(targetDir, `${conversationId}.db`));
+    backedUp = true;
+  }
+  if (fs.existsSync(annPath)) {
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.copyFileSync(annPath, path.join(targetDir, `${conversationId}.pbtxt`));
+    backedUp = true;
+  }
+
+  // Keep only the most recent 30 backup folders to avoid unbounded disk usage
+  if (backedUp && fs.existsSync(backupRoot)) {
+    try {
+      const dirs = fs
+        .readdirSync(backupRoot)
+        .map((name) => ({ name, p: path.join(backupRoot, name), st: safeStat(path.join(backupRoot, name)) }))
+        .filter((x) => x.st && x.st.isDirectory())
+        .sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
+      for (const old of dirs.slice(30)) {
+        fs.rmSync(old.p, { recursive: true, force: true });
+      }
+    } catch {}
+  }
+}
+
+function mergeSummaryRecords(dataDir, conversationId, summaryRecords) {
+  if (!DatabaseSync || !summaryRecords) return;
+  const dbPath = path.join(dataDir, 'conversation_summaries.db');
+  if (!fs.existsSync(dbPath)) return;
+
+  let db;
+  try {
+    db = new DatabaseSync(dbPath);
+    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec('BEGIN IMMEDIATE;');
+
+    if (summaryRecords.summary) {
+      const cols = Object.keys(summaryRecords.summary);
+      // Verify columns exist in target schema (handles version differences gracefully)
+      const targetCols = new Set(
+        db.prepare('PRAGMA table_info(conversation_summaries)').all().map((c) => c.name)
+      );
+      const validCols = cols.filter((c) => targetCols.has(c));
+      if (validCols.length > 0) {
+        const placeholders = validCols.map(() => '?').join(', ');
+        const quotedCols = validCols.map((c) => `"${c}"`).join(', ');
+        const values = validCols.map((c) => deserializeSqliteValue(summaryRecords.summary[c]));
+        db.prepare(`INSERT OR REPLACE INTO conversation_summaries (${quotedCols}) VALUES (${placeholders})`).run(
+          ...values
+        );
+      }
+    }
+
+    if (summaryRecords.parent) {
+      try {
+        const p = summaryRecords.parent;
+        db.prepare('INSERT OR REPLACE INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)').run(
+          deserializeSqliteValue(p.conversation_id),
+          deserializeSqliteValue(p.parent_id)
+        );
+      } catch {}
+    }
+
+    if (Array.isArray(summaryRecords.fts) && summaryRecords.fts.length > 0) {
+      try {
+        db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?').run(conversationId);
+        const ftsCols = [
+          'conversation_id',
+          'chunk_index',
+          'chunk_first_step',
+          'chunk_last_step',
+          'last_modified_time',
+          'step_count',
+          'last_step_created_at',
+          'archived',
+          'user_step_byte_offsets',
+          'agent_step_byte_offsets',
+          'title',
+          'workspace',
+          'project',
+          'user_body',
+          'agent_body',
+        ];
+        const placeholders = ftsCols.map(() => '?').join(', ');
+        const insertStmt = db.prepare(
+          `INSERT INTO conversations_fts (${ftsCols.join(', ')}) VALUES (${placeholders})`
+        );
+        for (const row of summaryRecords.fts) {
+          const vals = ftsCols.map((c) => deserializeSqliteValue(row[c]));
+          insertStmt.run(...vals);
+        }
+      } catch {}
+    }
+
+    db.exec('COMMIT;');
+  } catch (err) {
+    if (db) {
+      try {
+        db.exec('ROLLBACK;');
+      } catch {}
+    }
+    throw err;
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+}
+
+/**
+ * Import and safely merge a compressed conversation bundle into dataDir.
+ */
+function importConversationBundle(dataDir, gzipBuf, options = {}) {
+  const { createBackup = true } = options;
+  const jsonBuf = zlib.gunzipSync(gzipBuf);
+  const bundle = JSON.parse(jsonBuf.toString('utf8'));
+
+  if (!bundle || bundle.version !== 1 || !bundle.conversationId) {
+    throw new Error('无效的同步数据包格式');
+  }
+
+  const id = bundle.conversationId;
+  // Prevent path traversal
+  if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
+    throw new Error(`非法的 conversationId: ${id}`);
+  }
+
+  if (createBackup) {
+    backupExistingConversation(dataDir, id);
+  }
+
+  const convDir = path.join(dataDir, 'conversations');
+  const annDir = path.join(dataDir, 'annotations');
+  const brainDir = path.join(dataDir, 'brain', id);
+
+  fs.mkdirSync(convDir, { recursive: true });
+  fs.mkdirSync(annDir, { recursive: true });
+
+  const sourceDataDir = bundle.sourceDataDir || null;
+  const pathTransform = createAntigravityPathTransformer(dataDir, sourceDataDir);
+
+  // 1. Write conversation SQLite DB atomically & remap embedded absolute paths
+  let remappedDbFields = 0;
+  if (bundle.dbB64) {
+    const dbBuf = Buffer.from(bundle.dbB64, 'base64');
+    if (bundle.dbSha256 && sha256Buffer(dbBuf) !== bundle.dbSha256) {
+      throw new Error(`对话 ${id} 数据校验失败 (SHA-256 不匹配)`);
+    }
+    const dbPath = path.join(convDir, `${id}.db`);
+    const tmpPath = `${dbPath}.sync.tmp`;
+    fs.writeFileSync(tmpPath, dbBuf);
+
+    // Remap source machine paths inside SQLite protobuf blobs before swapping into place
+    try {
+      const rwRes = rewriteConversationDbPaths(tmpPath, dataDir, sourceDataDir);
+      remappedDbFields = rwRes.modifiedFields;
+    } catch {
+      // Keep original snapshot if rewrite fails for any unexpected schema
+    }
+
+    // Clean stale WAL/SHM files before replacing main DB
+    for (const suffix of ['-wal', '-shm']) {
+      const sidecar = `${dbPath}${suffix}`;
+      if (fs.existsSync(sidecar)) {
+        try {
+          fs.unlinkSync(sidecar);
+        } catch {}
+      }
+    }
+    fs.renameSync(tmpPath, dbPath);
+
+    if (bundle.dbMtimeMs) {
+      const t = new Date(bundle.dbMtimeMs);
+      try {
+        fs.utimesSync(dbPath, t, t);
+      } catch {}
+    }
+  }
+
+  // 2. Write annotation pbtxt (with path remapping)
+  if (bundle.annotationB64) {
+    const annText = Buffer.from(bundle.annotationB64, 'base64').toString('utf8');
+    const remappedAnn = pathTransform(annText);
+    const annDest = path.join(annDir, `${id}.pbtxt`);
+    fs.writeFileSync(annDest, remappedAnn, 'utf8');
+    if (bundle.annMtimeMs) {
+      const t = new Date(bundle.annMtimeMs);
+      try {
+        fs.utimesSync(annDest, t, t);
+      } catch {}
+    }
+  }
+
+  // 3. Restore brain/ files & remap paths inside text/HTML/Markdown artifacts
+  if (Array.isArray(bundle.brainFiles) && bundle.brainFiles.length > 0) {
+    fs.mkdirSync(brainDir, { recursive: true });
+    for (const bf of bundle.brainFiles) {
+      const safeRel = path.normalize(bf.relPath).replace(/^(\.\.(\/|\\|$))+/, '');
+      const destPath = path.join(brainDir, safeRel);
+      if (!destPath.startsWith(brainDir)) continue;
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      fs.writeFileSync(destPath, Buffer.from(bf.dataB64, 'base64'));
+      if (bf.mtimeMs) {
+        const t = new Date(bf.mtimeMs);
+        try {
+          fs.utimesSync(destPath, t, t);
+        } catch {}
+      }
+    }
+    try {
+      rewriteBrainTextFiles(brainDir, dataDir, sourceDataDir);
+    } catch {}
+  }
+
+  // 4. Merge conversation_summaries.db row-by-row (with path remapping)
+  if (bundle.summaryRecords) {
+    try {
+      rewriteSummaryRecordsInPlace(bundle.summaryRecords, dataDir, sourceDataDir);
+      mergeSummaryRecords(dataDir, id, bundle.summaryRecords);
+    } catch {
+      // Non-fatal if summary DB is locked by Antigravity; the .db file itself is already synced
+    }
+  }
+
+  return {
+    conversationId: id,
+    restoredDb: Boolean(bundle.dbB64),
+    restoredAnnotation: Boolean(bundle.annotationB64),
+    restoredBrainFiles: Array.isArray(bundle.brainFiles) ? bundle.brainFiles.length : 0,
+    remappedDbFields,
+  };
+}
+
+module.exports = {
+  getDefaultDataDir,
+  scanConversations,
+  exportConversationBundle,
+  importConversationBundle,
+  hasSqliteSupport: Boolean(DatabaseSync),
+};
