@@ -1,2 +1,136 @@
-# antigravity-sync
-Antigravity 多终端聊天记录一键同步工具（同账号在线发现 · AES-256-GCM 端到端加密 · 跨设备路径自动修复）
+<p align="center">
+  <img src="./build/icon.png" alt="Antigravity Sync Logo" width="112" height="112" />
+</p>
+
+<h1 align="center">Antigravity Sync</h1>
+
+<p align="center">
+  <strong>多终端 Antigravity 聊天记录一键同步工具（同账号在线发现 · 端到端加密 · 跨用户名路径自动修复）</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square&logo=windows" alt="Platform" />
+  <img src="https://img.shields.io/badge/Version-v1.1.0-3B82F6?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Encryption-AES--256--GCM-10B981?style=flat-square" alt="Encryption" />
+  <img src="https://img.shields.io/badge/License-MIT-8B5CF6?style=flat-square" alt="License" />
+</p>
+
+---
+
+## ✨ 简介
+
+**Antigravity Sync** 是一款专为 **Google Antigravity** 打造的 Windows 桌面聊天文件同步软件。参考 WorkBuddy 的设备在线发现思路，支持多台电脑登录同一同步账号后实时感知在线状态，并一键完成双向增量同步。
+
+它针对 Antigravity 的底层存储结构（WAL 模式 SQLite、Protobuf 二进制步骤载荷、`brain/` 产物与媒体、`conversation_summaries.db` 摘要与全文索引）做了深度适配，确保跨终端同步后**聊天记录完整合并、网页与附件链接可直接打开、不损坏本地数据库**。
+
+---
+
+## 🚀 核心特性
+
+- **双模同账号在线发现**
+  - **局域网零配置直连（默认开启）**：同一 Wi-Fi / 路由器下的终端通过 HMAC 签名 UDP 广播在 3 秒内自动发现彼此，直接建立高速局域网加密通道。
+  - **跨公网中继模式（可选）**：附带轻量级中继服务端 [`relay-server/server.js`](./relay-server/server.js)，部署到任意云服务器/NAS（或软件内一键启动本机中继）即可实现公司电脑 ↔ 家里电脑跨网实时同步。
+- **端到端加密（E2EE）**
+  - 基于 `scrypt` 密钥派生与 **AES-256-GCM** 认证加密。中继服务器与局域网广播仅见账号哈希指纹，无法获取明文密钥或解密任何聊天数据。
+- **二进制安全的跨设备路径自动重映射**
+  - 针对两台电脑 Windows 用户名不同（如 `C:\Users\Office\...` ↔ `C:\Users\Home\...`，含中文用户名及 `%XX` URL 编码）导致同步后聊天内网页/图片打不开的问题，内置递归 **Protobuf Wire-Format 路径重写引擎**，导入时自动重写数据库二进制字段及 `brain/` 文本产物中的路径，并精确重算每层 varint 长度前缀。
+  - 主界面提供 **「🔧 修复本机文件路径」** 一键修复工具。
+- **按需单次同步，绝不循环刷盘**
+  - 默认采用**手动点击一键同步**（单次同步完成即停）；即使开启「首次上线自动同步」，每台设备也仅在首次上线时触发 1 次并自动挂起。
+- **Antigravity 专属安全合并与自动备份**
+  - 导出时使用 SQLite `VACUUM INTO` 生成一致性快照，避免 Antigravity 运行时 WAL 锁损坏数据。
+  - 逐行合并 `conversation_summaries.db`（含 `conversations_fts` 全文索引与 `conversation_parents`），保留双端各自独有的历史对话。
+  - 每次覆盖前自动备份至 `%USERPROFILE%\.gemini\antigravity\.sync_backups\`（自动轮转保留最近 30 份）。
+- **独立便携 `.exe` + Windows 系统托盘**
+  - 打包为免安装单文件，支持最小化到右下角系统托盘后台常驻，同步完成后弹出系统通知。
+
+---
+
+## 🏗️ 同步架构
+
+```mermaid
+flowchart LR
+    A["终端 A (Antigravity)<br/>C:\Users\UserA\.gemini\antigravity"] <-->|"LAN 直连 (UDP 发现 + HTTP AES-GCM)"| B["终端 B (Antigravity)<br/>C:\Users\UserB\.gemini\antigravity"]
+    A <-->|"跨公网 E2EE WebSocket"| R["轻量中继服务器<br/>relay-server (仅转发密文)"]
+    R <-->|"跨公网 E2EE WebSocket"| B
+```
+
+---
+
+## 📦 快速开始
+
+### 1. 下载便携版（推荐）
+前往本仓库的 **[Releases](../../releases)** 页面下载最新的 `Antigravity-Sync-1.1.0-Portable.exe`，无需安装 Node.js 或 Python，双击即可运行。
+
+### 2. 多终端配对同步
+1. 在两台 Windows 电脑上分别打开 **Antigravity Sync**。
+2. 输入**完全一致**的「同步账号」与「同步密钥」，并设置各自的设备名称（如 `办公室电脑`、`家里台式机`）。
+3. 点击 **「🚀 登录并上线发现」**。
+4. 在「在线终端」看到对方绿点在线后，点击 **「⚡ 一键全部同步」**（或先点 **「🔍 差异对比」** 预览变更）。
+5. 同步完成后，重启或刷新 Antigravity 客户端即可看到完整合并后的对话与附件。
+
+---
+
+## 🌐 部署跨公网中继服务端（可选）
+
+如果两台电脑不在同一局域网（例如公司电脑 ↔ 家里电脑），可在任意云服务器或 NAS 上启动自带的轻量中继：
+
+```bash
+cd relay-server
+npm install ws
+PORT=19529 node server.js
+```
+
+然后在各终端的 **「账号与设置 → 跨公网中继地址」** 中填入 `ws://你的服务器IP:19529` 并保存上线即可。
+
+---
+
+## 🛠️ 本地开发与构建
+
+> 环境要求：Node.js 22+（需内置 `node:sqlite`）
+
+```powershell
+# 安装依赖
+npm install
+
+# 启动桌面端开发运行
+npm start
+
+# 运行自动化测试（Protobuf 路径重写测试 + 端到端双向同步测试）
+node test/path-rewriter.test.js
+node test/e2e-sync.test.js
+
+# 打包 Windows x64 独立便携 exe
+npm run build:win
+```
+
+---
+
+## 📁 目录结构
+
+```text
+antigravity-sync/
+├── build/                      # 应用图标 (icon.ico / icon.png)
+├── relay-server/
+│   └── server.js               # 跨公网轻量中继信令服务端
+├── src/
+│   ├── core/
+│   │   ├── antigravityStore.js # Antigravity 数据扫描、VACUUM 快照与安全合并
+│   │   ├── crypto.js           # scrypt 密钥派生 + AES-256-GCM 端到端加密
+│   │   ├── diffEngine.js       # 双向增量差异比对与冲突策略
+│   │   ├── pathRewriter.js     # Protobuf 二进制安全路径重映射与一键修复
+│   │   └── syncNode.js         # 局域网 UDP 发现 + HTTP/Relay 双模同步节点
+│   ├── renderer/               # Electron 桌面端前端界面
+│   ├── configStore.js          # 本地配置持久化
+│   ├── main.js                 # Electron 主进程与系统托盘
+│   └── preload.js              # 安全 IPC 桥接
+└── test/
+    ├── e2e-sync.test.js        # 端到端同步自动化测试
+    └── path-rewriter.test.js   # Protobuf 路径重写与完整性测试
+```
+
+---
+
+## 📄 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源。

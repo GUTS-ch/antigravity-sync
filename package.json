@@ -1,0 +1,49 @@
+{
+  "name": "antigravity-sync",
+  "version": "1.1.0",
+  "description": "Antigravity 多终端聊天文件一键同步软件（同账号在线发现 + 端到端加密双模同步）",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "relay": "node relay-server/server.js",
+    "test": "node test/e2e-sync.test.js",
+    "build:win": "electron-builder --win portable --x64",
+    "build:dir": "electron-builder --win dir --x64"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "electron": "^35.2.1",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.antigravity.chatsync",
+    "productName": "Antigravity Sync",
+    "electronDist": "node_modules/electron/dist",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "relay-server/**/*",
+      "build/icon.png",
+      "build/icon.ico",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "signExecutable": false,
+      "target": [
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ],
+      "artifactName": "Antigravity-Sync-${version}-Portable.exe"
+    },
+    "portable": {
+      "artifactName": "Antigravity-Sync-${version}-Portable.exe"
+    }
+  }
+}
