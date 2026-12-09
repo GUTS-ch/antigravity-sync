@@ -403,6 +403,9 @@ function rewriteBrainTextFiles(brainConvDir, targetDataDir, sourceDataDir = null
           const rewritten = transformStr(content);
           if (rewritten !== content) {
             fs.writeFileSync(full, rewritten, 'utf8');
+            try {
+              fs.utimesSync(full, st.atime, st.mtime);
+            } catch {}
             modifiedFiles += 1;
           }
         } catch {}
@@ -487,6 +490,7 @@ function repairLocalDataDirPaths(dataDir, options = {}) {
 
     let dbChanged = false;
     if (needsDbCheck) {
+      const origDbStat = fs.statSync(dbPath);
       if (createBackup) {
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         const backupDir = path.join(dataDir, '.sync_backups', `pathfix_${stamp}_${id.slice(0, 8)}`);
@@ -498,6 +502,9 @@ function repairLocalDataDirPaths(dataDir, options = {}) {
         dbChanged = true;
         report.modifiedDbFields += res.modifiedFields;
       }
+      try {
+        fs.utimesSync(dbPath, origDbStat.atime, origDbStat.mtime);
+      } catch {}
     }
 
     // Rewrite brain text files
@@ -509,10 +516,14 @@ function repairLocalDataDirPaths(dataDir, options = {}) {
     let annChanged = false;
     if (fs.existsSync(annPath)) {
       try {
+        const origAnnStat = fs.statSync(annPath);
         const annStr = fs.readFileSync(annPath, 'utf8');
         const newAnn = transformStr(annStr);
         if (newAnn !== annStr) {
           fs.writeFileSync(annPath, newAnn, 'utf8');
+          try {
+            fs.utimesSync(annPath, origAnnStat.atime, origAnnStat.mtime);
+          } catch {}
           annChanged = true;
         }
       } catch {}

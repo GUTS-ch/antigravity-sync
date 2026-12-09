@@ -131,16 +131,136 @@ function readSummariesMap(dataDir) {
   return map;
 }
 
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {}
+  }
+}
+
+function renameSyncWithRetry(src, dest, maxAttempts = 5) {
+  let lastErr;
+  for (let i = 0; i < maxAttempts; i++) {
+    try {
+      fs.renameSync(src, dest);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES') && i < maxAttempts - 1) {
+        sleepSync(250 * (i + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
+function unlinkSyncWithRetry(filePath, maxAttempts = 5) {
+  if (!fs.existsSync(filePath)) return;
+  let lastErr;
+  for (let i = 0; i < maxAttempts; i++) {
+    try {
+      fs.unlinkSync(filePath);
+      return;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return;
+      lastErr = err;
+      if (err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES') && i < maxAttempts - 1) {
+        sleepSync(250 * (i + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
 /**
- * Scan all conversations in an Antigravity data directory and return a manifest array.
+ * Scan a single conversation by ID to build its manifest entry (fast O(1) rescan after import/push).
  */
-function scanConversations(dataDir = DEFAULT_DATA_DIR, options = {}) {
+function scanSingleConversation(dataDir = DEFAULT_DATA_DIR, id, options = {}, preloadedSummaries = null) {
   const { includeBrain = true, skipLogs = true } = options;
-  const summaries = readSummariesMap(dataDir);
+  const summaries = preloadedSummaries || readSummariesMap(dataDir);
 
   const convDir = path.join(dataDir, 'conversations');
   const annDir = path.join(dataDir, 'annotations');
   const brainDir = path.join(dataDir, 'brain');
+
+  const dbPath = path.join(convDir, `${id}.db`);
+  const walPath = path.join(convDir, `${id}.db-wal`);
+  const annPath = path.join(annDir, `${id}.pbtxt`);
+  const convBrainDir = path.join(brainDir, id);
+
+  const dbStat = safeStat(dbPath);
+  const walStat = safeStat(walPath);
+  const annStat = safeStat(annPath);
+  if (!dbStat && !annStat) return null;
+
+  const brainFiles = includeBrain ? collectFilesRecursive(convBrainDir, { skipLogs }) : [];
+
+  const dbSize = (dbStat ? dbStat.size : 0) + (walStat ? walStat.size : 0);
+  const annBuf = annStat ? fs.readFileSync(annPath) : null;
+  const annotationHash = annBuf ? sha256Buffer(annBuf).slice(0, 16) : '';
+  const brainSize = brainFiles.reduce((acc, f) => acc + f.size, 0);
+  const brainDigest = computeBrainDigest(brainFiles);
+
+  const summary = summaries.get(id) || null;
+  const fileMtimeMs = Math.max(
+    dbStat ? dbStat.mtimeMs : 0,
+    walStat ? walStat.mtimeMs : 0,
+    annStat ? annStat.mtimeMs : 0,
+    ...brainFiles.map((f) => f.mtimeMs)
+  );
+
+  const lastModifiedMs = Math.max(summary ? summary.lastModifiedMs : 0, Math.floor(fileMtimeMs));
+  const stepCount = summary ? summary.stepCount : 0;
+
+  const contentHash = crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        id,
+        dbSize,
+        stepCount,
+        annotationHash,
+        brainDigest,
+        lastModSec: Math.floor(lastModifiedMs / 1000),
+      })
+    )
+    .digest('hex')
+    .slice(0, 24);
+
+  return {
+    conversationId: id,
+    title: (summary && summary.title) || `对话 ${id.slice(0, 8)}`,
+    preview: (summary && summary.preview) || '',
+    stepCount,
+    lastModifiedMs,
+    lastModifiedTime: (summary && summary.lastModifiedTime) || new Date(lastModifiedMs || Date.now()).toISOString(),
+    dbSize,
+    annotationHash,
+    brainFileCount: brainFiles.length,
+    brainSize,
+    brainDigest,
+    totalSize: dbSize + (annStat ? annStat.size : 0) + brainSize,
+    contentHash,
+    hasDb: Boolean(dbStat),
+    hasAnnotation: Boolean(annStat),
+    hasSummary: Boolean(summary),
+  };
+}
+
+/**
+ * Scan all conversations in an Antigravity data directory and return a manifest array.
+ */
+function scanConversations(dataDir = DEFAULT_DATA_DIR, options = {}) {
+  const summaries = readSummariesMap(dataDir);
+
+  const convDir = path.join(dataDir, 'conversations');
+  const annDir = path.join(dataDir, 'annotations');
 
   const ids = new Set();
 
@@ -161,7 +281,6 @@ function scanConversations(dataDir = DEFAULT_DATA_DIR, options = {}) {
   }
 
   for (const id of summaries.keys()) {
-    // Only include summary entries that actually have local data files
     const hasDb = fs.existsSync(path.join(convDir, `${id}.db`));
     const hasAnn = fs.existsSync(path.join(annDir, `${id}.pbtxt`));
     if (hasDb || hasAnn) {
@@ -170,69 +289,9 @@ function scanConversations(dataDir = DEFAULT_DATA_DIR, options = {}) {
   }
 
   const manifest = [];
-
   for (const id of ids) {
-    const dbPath = path.join(convDir, `${id}.db`);
-    const walPath = path.join(convDir, `${id}.db-wal`);
-    const annPath = path.join(annDir, `${id}.pbtxt`);
-    const convBrainDir = path.join(brainDir, id);
-
-    const dbStat = safeStat(dbPath);
-    const walStat = safeStat(walPath);
-    const annStat = safeStat(annPath);
-    const brainFiles = includeBrain ? collectFilesRecursive(convBrainDir, { skipLogs }) : [];
-
-    const dbSize = (dbStat ? dbStat.size : 0) + (walStat ? walStat.size : 0);
-    const annBuf = annStat ? fs.readFileSync(annPath) : null;
-    const annotationHash = annBuf ? sha256Buffer(annBuf).slice(0, 16) : '';
-    const brainSize = brainFiles.reduce((acc, f) => acc + f.size, 0);
-    const brainDigest = computeBrainDigest(brainFiles);
-
-    const summary = summaries.get(id) || null;
-    const fileMtimeMs = Math.max(
-      dbStat ? dbStat.mtimeMs : 0,
-      walStat ? walStat.mtimeMs : 0,
-      annStat ? annStat.mtimeMs : 0,
-      ...brainFiles.map((f) => f.mtimeMs)
-    );
-
-    const lastModifiedMs = Math.max(summary ? summary.lastModifiedMs : 0, Math.floor(fileMtimeMs));
-    const stepCount = summary ? summary.stepCount : 0;
-
-    // Fast deterministic content hash for quick diffing
-    const contentHash = crypto
-      .createHash('sha256')
-      .update(
-        JSON.stringify({
-          id,
-          dbSize,
-          stepCount,
-          annotationHash,
-          brainDigest,
-          lastModSec: Math.floor(lastModifiedMs / 1000),
-        })
-      )
-      .digest('hex')
-      .slice(0, 24);
-
-    manifest.push({
-      conversationId: id,
-      title: (summary && summary.title) || `对话 ${id.slice(0, 8)}`,
-      preview: (summary && summary.preview) || '',
-      stepCount,
-      lastModifiedMs,
-      lastModifiedTime: (summary && summary.lastModifiedTime) || new Date(lastModifiedMs || Date.now()).toISOString(),
-      dbSize,
-      annotationHash,
-      brainFileCount: brainFiles.length,
-      brainSize,
-      brainDigest,
-      totalSize: dbSize + (annStat ? annStat.size : 0) + brainSize,
-      contentHash,
-      hasDb: Boolean(dbStat),
-      hasAnnotation: Boolean(annStat),
-      hasSummary: Boolean(summary),
-    });
+    const entry = scanSingleConversation(dataDir, id, options, summaries);
+    if (entry) manifest.push(entry);
   }
 
   manifest.sort((a, b) => (b.lastModifiedMs || 0) - (a.lastModifiedMs || 0));
@@ -240,25 +299,61 @@ function scanConversations(dataDir = DEFAULT_DATA_DIR, options = {}) {
 }
 
 /**
- * Safely snapshot a SQLite DB (handles live WAL files cleanly via VACUUM INTO).
+ * Safely snapshot a SQLite DB (handles live WAL files cleanly via VACUUM INTO + temp WAL-copy fallback).
  */
 function snapshotSqliteDb(dbPath) {
   if (!fs.existsSync(dbPath)) return null;
 
   if (DatabaseSync) {
-    const tmpFile = path.join(os.tmpdir(), `agy-snap-${crypto.randomUUID()}.db`);
+    // Attempt 1: direct VACUUM INTO with retries
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const tmpFile = path.join(os.tmpdir(), `agy-snap-${crypto.randomUUID()}.db`);
+      let db;
+      try {
+        db = new DatabaseSync(dbPath);
+        db.exec('PRAGMA busy_timeout = 5000;');
+        const escaped = tmpFile.replace(/'/g, "''");
+        db.exec(`VACUUM INTO '${escaped}';`);
+        db.close();
+        db = null;
+        const buf = fs.readFileSync(tmpFile);
+        try {
+          fs.unlinkSync(tmpFile);
+        } catch {}
+        return buf;
+      } catch {
+        if (db) {
+          try {
+            db.close();
+          } catch {}
+        }
+        try {
+          if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+        } catch {}
+        if (attempt < 2) sleepSync(300 * (attempt + 1));
+      }
+    }
+
+    // Attempt 2: copy .db + .db-wal + .db-shm into isolated temp dir and checkpoint + VACUUM INTO
+    const tmpDir = path.join(os.tmpdir(), `agy-walcopy-${crypto.randomUUID()}`);
     let db;
     try {
-      db = new DatabaseSync(dbPath);
+      fs.mkdirSync(tmpDir, { recursive: true });
+      const copiedDb = path.join(tmpDir, 'conv.db');
+      fs.copyFileSync(dbPath, copiedDb);
+      if (fs.existsSync(`${dbPath}-wal`)) fs.copyFileSync(`${dbPath}-wal`, `${copiedDb}-wal`);
+      if (fs.existsSync(`${dbPath}-shm`)) fs.copyFileSync(`${dbPath}-shm`, `${copiedDb}-shm`);
+      const outDb = path.join(tmpDir, 'out.db');
+      db = new DatabaseSync(copiedDb);
       db.exec('PRAGMA busy_timeout = 4000;');
-      const escaped = tmpFile.replace(/'/g, "''");
-      db.exec(`VACUUM INTO '${escaped}';`);
+      try {
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      } catch {}
+      db.exec(`VACUUM INTO '${outDb.replace(/'/g, "''")}';`);
       db.close();
       db = null;
-      const buf = fs.readFileSync(tmpFile);
-      try {
-        fs.unlinkSync(tmpFile);
-      } catch {}
+      const buf = fs.readFileSync(outDb);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
       return buf;
     } catch {
       if (db) {
@@ -267,12 +362,12 @@ function snapshotSqliteDb(dbPath) {
         } catch {}
       }
       try {
-        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+        fs.rmSync(tmpDir, { recursive: true, force: true });
       } catch {}
     }
   }
 
-  // Fallback: direct read
+  // Last-resort fallback: direct read
   return fs.readFileSync(dbPath);
 }
 
@@ -352,10 +447,12 @@ function exportConversationBundle(dataDir, conversationId, options = {}) {
   const { includeBrain = true, skipLogs = true } = options;
 
   const dbPath = path.join(dataDir, 'conversations', `${conversationId}.db`);
+  const walPath = path.join(dataDir, 'conversations', `${conversationId}.db-wal`);
   const annPath = path.join(dataDir, 'annotations', `${conversationId}.pbtxt`);
   const convBrainDir = path.join(dataDir, 'brain', conversationId);
 
   const dbStat = safeStat(dbPath);
+  const walStat = safeStat(walPath);
   const annStat = safeStat(annPath);
   const dbBuf = snapshotSqliteDb(dbPath);
   const annBuf = fs.existsSync(annPath) ? fs.readFileSync(annPath) : null;
@@ -368,13 +465,25 @@ function exportConversationBundle(dataDir, conversationId, options = {}) {
   }));
 
   const summaryRecords = extractSummaryRecords(dataDir, conversationId);
+  const summaryTs =
+    summaryRecords && summaryRecords.summary && summaryRecords.summary.last_modified_time
+      ? Date.parse(String(summaryRecords.summary.last_modified_time.v || '')) || 0
+      : 0;
+  const effectiveLastModifiedMs = Math.max(
+    summaryTs,
+    dbStat ? Math.floor(dbStat.mtimeMs) : 0,
+    walStat ? Math.floor(walStat.mtimeMs) : 0,
+    annStat ? Math.floor(annStat.mtimeMs) : 0,
+    ...brainFiles.map((f) => Math.floor(f.mtimeMs || 0))
+  );
 
   const bundleObj = {
     version: 1,
     conversationId,
     sourceDataDir: path.resolve(dataDir),
     exportedAt: Date.now(),
-    dbMtimeMs: dbStat ? dbStat.mtimeMs : null,
+    effectiveLastModifiedMs,
+    dbMtimeMs: Math.max(dbStat ? dbStat.mtimeMs : 0, walStat ? walStat.mtimeMs : 0) || null,
     annMtimeMs: annStat ? annStat.mtimeMs : null,
     dbB64: dbBuf ? dbBuf.toString('base64') : null,
     dbSha256: dbBuf ? sha256Buffer(dbBuf) : null,
@@ -387,10 +496,11 @@ function exportConversationBundle(dataDir, conversationId, options = {}) {
   return zlib.gzipSync(jsonBuf, { level: 6 });
 }
 
-function backupExistingConversation(dataDir, conversationId) {
+function backupExistingConversation(dataDir, conversationId, prefix = '') {
   const backupRoot = path.join(dataDir, '.sync_backups');
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const targetDir = path.join(backupRoot, `${stamp}_${conversationId.slice(0, 8)}`);
+  const tag = prefix ? `${prefix}_${stamp}_${conversationId.slice(0, 8)}` : `${stamp}_${conversationId.slice(0, 8)}`;
+  const targetDir = path.join(backupRoot, tag);
 
   const dbPath = path.join(dataDir, 'conversations', `${conversationId}.db`);
   const annPath = path.join(dataDir, 'annotations', `${conversationId}.pbtxt`);
@@ -508,11 +618,121 @@ function mergeSummaryRecords(dataDir, conversationId, summaryRecords) {
   }
 }
 
+function mergeSummaryRecordsWithRetry(dataDir, conversationId, summaryRecords, maxAttempts = 5) {
+  let lastErr;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      mergeSummaryRecords(dataDir, conversationId, summaryRecords);
+      return { ok: true, error: null };
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err && err.message || '');
+      if (/busy|locked/i.test(msg) && attempt < maxAttempts - 1) {
+        sleepSync(350 * (attempt + 1));
+        continue;
+      }
+      return { ok: false, error: msg || '摘要库写入失败' };
+    }
+  }
+  return { ok: false, error: (lastErr && lastErr.message) || '摘要库写入超时' };
+}
+
+function deleteSummaryRecords(dataDir, conversationId) {
+  if (!DatabaseSync) return { ok: true, error: null };
+  const dbPath = path.join(dataDir, 'conversation_summaries.db');
+  if (!fs.existsSync(dbPath)) return { ok: true, error: null };
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    let db;
+    try {
+      db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA busy_timeout = 5000;');
+      db.exec('BEGIN IMMEDIATE;');
+      db.prepare('DELETE FROM conversation_summaries WHERE conversation_id = ?').run(conversationId);
+      try {
+        db.prepare('DELETE FROM conversation_parents WHERE conversation_id = ?').run(conversationId);
+      } catch {}
+      try {
+        db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?').run(conversationId);
+      } catch {}
+      db.exec('COMMIT;');
+      db.close();
+      return { ok: true, error: null };
+    } catch (err) {
+      if (db) {
+        try {
+          db.exec('ROLLBACK;');
+        } catch {}
+        try {
+          db.close();
+        } catch {}
+      }
+      const msg = String(err && err.message || '');
+      if (/busy|locked/i.test(msg) && attempt < 4) {
+        sleepSync(350 * (attempt + 1));
+        continue;
+      }
+      return { ok: false, error: msg || '摘要库删除失败' };
+    }
+  }
+  return { ok: false, error: '摘要库删除超时' };
+}
+
+/**
+ * Safely delete a local conversation (with automatic pre-delete backup to `.sync_backups/`).
+ */
+function deleteLocalConversation(dataDir, conversationId, options = {}) {
+  const { createBackup = true } = options;
+  if (!conversationId || !/^[a-zA-Z0-9_-]+$/.test(conversationId)) {
+    throw new Error(`非法的 conversationId: ${conversationId}`);
+  }
+
+  if (createBackup) {
+    backupExistingConversation(dataDir, conversationId, 'deleted');
+  }
+
+  const convDir = path.join(dataDir, 'conversations');
+  const annDir = path.join(dataDir, 'annotations');
+  const brainDir = path.join(dataDir, 'brain', conversationId);
+
+  const dbPath = path.join(convDir, `${conversationId}.db`);
+  const annPath = path.join(annDir, `${conversationId}.pbtxt`);
+
+  try {
+    unlinkSyncWithRetry(`${dbPath}-wal`);
+    unlinkSyncWithRetry(`${dbPath}-shm`);
+    unlinkSyncWithRetry(dbPath);
+  } catch (err) {
+    if (err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES')) {
+      throw new Error(`对话 ${conversationId.slice(0, 8)} 正在被 Antigravity 占用，无法删除，请先切到其他对话或关闭 Antigravity 后重试`);
+    }
+    throw err;
+  }
+
+  try {
+    unlinkSyncWithRetry(annPath);
+  } catch {}
+
+  if (fs.existsSync(brainDir)) {
+    try {
+      fs.rmSync(brainDir, { recursive: true, force: true });
+    } catch {}
+  }
+
+  const sumRes = deleteSummaryRecords(dataDir, conversationId);
+  return {
+    conversationId,
+    deleted: true,
+    summaryDeleted: sumRes.ok,
+    summaryWarning: sumRes.ok ? null : sumRes.error,
+  };
+}
+
 /**
  * Import and safely merge a compressed conversation bundle into dataDir.
  */
 function importConversationBundle(dataDir, gzipBuf, options = {}) {
-  const { createBackup = true } = options;
+  const { createBackup = true, targetMtimeMs = null } = options;
   const jsonBuf = zlib.gunzipSync(gzipBuf);
   const bundle = JSON.parse(jsonBuf.toString('utf8'));
 
@@ -564,14 +784,29 @@ function importConversationBundle(dataDir, gzipBuf, options = {}) {
       const sidecar = `${dbPath}${suffix}`;
       if (fs.existsSync(sidecar)) {
         try {
-          fs.unlinkSync(sidecar);
+          unlinkSyncWithRetry(sidecar, 3);
         } catch {}
       }
     }
-    fs.renameSync(tmpPath, dbPath);
+    try {
+      renameSyncWithRetry(tmpPath, dbPath, 5);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {}
+      if (err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES')) {
+        throw new Error(`对话 ${id.slice(0, 8)} 正在被 Antigravity 占用，无法写入，请切到其他对话或稍后重试`);
+      }
+      throw err;
+    }
 
-    if (bundle.dbMtimeMs) {
-      const t = new Date(bundle.dbMtimeMs);
+    const desiredDbMtime = Math.max(
+      Number(targetMtimeMs) || 0,
+      Number(bundle.effectiveLastModifiedMs) || 0,
+      Number(bundle.dbMtimeMs) || 0
+    );
+    if (desiredDbMtime > 0) {
+      const t = new Date(desiredDbMtime);
       try {
         fs.utimesSync(dbPath, t, t);
       } catch {}
@@ -592,7 +827,7 @@ function importConversationBundle(dataDir, gzipBuf, options = {}) {
     }
   }
 
-  // 3. Restore brain/ files & remap paths inside text/HTML/Markdown artifacts
+  // 3. Restore brain/ files & remap paths inside text/HTML/Markdown artifacts (preserving mtimes)
   if (Array.isArray(bundle.brainFiles) && bundle.brainFiles.length > 0) {
     fs.mkdirSync(brainDir, { recursive: true });
     for (const bf of bundle.brainFiles) {
@@ -613,14 +848,14 @@ function importConversationBundle(dataDir, gzipBuf, options = {}) {
     } catch {}
   }
 
-  // 4. Merge conversation_summaries.db row-by-row (with path remapping)
+  // 4. Merge conversation_summaries.db row-by-row (with path remapping + lock retries)
+  let summaryMerged = true;
+  let summaryWarning = null;
   if (bundle.summaryRecords) {
-    try {
-      rewriteSummaryRecordsInPlace(bundle.summaryRecords, dataDir, sourceDataDir);
-      mergeSummaryRecords(dataDir, id, bundle.summaryRecords);
-    } catch {
-      // Non-fatal if summary DB is locked by Antigravity; the .db file itself is already synced
-    }
+    rewriteSummaryRecordsInPlace(bundle.summaryRecords, dataDir, sourceDataDir);
+    const mergeRes = mergeSummaryRecordsWithRetry(dataDir, id, bundle.summaryRecords, 5);
+    summaryMerged = mergeRes.ok;
+    summaryWarning = mergeRes.error;
   }
 
   return {
@@ -629,13 +864,17 @@ function importConversationBundle(dataDir, gzipBuf, options = {}) {
     restoredAnnotation: Boolean(bundle.annotationB64),
     restoredBrainFiles: Array.isArray(bundle.brainFiles) ? bundle.brainFiles.length : 0,
     remappedDbFields,
+    summaryMerged,
+    summaryWarning,
   };
 }
 
 module.exports = {
   getDefaultDataDir,
+  scanSingleConversation,
   scanConversations,
   exportConversationBundle,
   importConversationBundle,
+  deleteLocalConversation,
   hasSqliteSupport: Boolean(DatabaseSync),
 };
