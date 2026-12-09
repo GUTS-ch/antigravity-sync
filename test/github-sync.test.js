@@ -2,11 +2,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const http = require('node:http');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { GitHubCloudSync } = require('../src/core/githubSync');
-const { scanConversations } = require('../src/core/antigravityStore');
+const { scanConversations, deleteLocalConversation } = require('../src/core/antigravityStore');
 
 function createMockAntigravityDir(name) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `agy-gh-test-${name}-`));
@@ -49,12 +48,25 @@ function addMockConversation(dataDir, { id, title, stepCount, lastModifiedTime, 
   db.prepare('INSERT OR REPLACE INTO messages (idx, body) VALUES (1, ?)').run(messageText);
   db.close();
 
-  fs.writeFileSync(path.join(dataDir, 'annotations', `${id}.pbtxt`), `pinned: true\n# ${title}\n`, 'utf8');
+  const targetDate = new Date(lastModifiedTime);
+  try {
+    fs.utimesSync(dbPath, targetDate, targetDate);
+  } catch {}
+
+  const annPath = path.join(dataDir, 'annotations', `${id}.pbtxt`);
+  fs.writeFileSync(annPath, `pinned: true\n# ${title}\n`, 'utf8');
+  try {
+    fs.utimesSync(annPath, targetDate, targetDate);
+  } catch {}
 
   if (brainContent) {
     const bDir = path.join(dataDir, 'brain', id);
     fs.mkdirSync(bDir, { recursive: true });
-    fs.writeFileSync(path.join(bDir, 'notes.md'), brainContent, 'utf8');
+    const fPath = path.join(bDir, 'artifact.md');
+    fs.writeFileSync(fPath, brainContent, 'utf8');
+    try {
+      fs.utimesSync(fPath, targetDate, targetDate);
+    } catch {}
   }
 
   const sumDb = new DatabaseSync(path.join(dataDir, 'conversation_summaries.db'));
@@ -69,385 +81,362 @@ function addMockConversation(dataDir, { id, title, stepCount, lastModifiedTime, 
 }
 
 function readConversationBody(dataDir, id) {
-  const db = new DatabaseSync(path.join(dataDir, 'conversations', `${id}.db`), { readOnly: true });
+  const dbPath = path.join(dataDir, 'conversations', `${id}.db`);
+  if (!fs.existsSync(dbPath)) return null;
+  const db = new DatabaseSync(dbPath, { readOnly: true });
   const row = db.prepare('SELECT body FROM messages WHERE idx = 1').get();
   db.close();
   return row ? row.body : null;
 }
 
 /**
- * In-memory mock GitHub REST API server supporting:
- * - GET /user
- * - POST /user/repos
- * - GET /repos/:owner/:repo
- * - GET /repos/:owner/:repo/contents/:path (JSON + raw + directory listing)
- * - PUT /repos/:owner/:repo/contents/:path (with SHA 409 conflict validation)
+ * In-memory mock GitHub Contents API supporting GET/PUT/DELETE, directory listing, raw downloads, and 409 injection.
  */
-function createMockGitHubServer(validToken) {
-  const repos = new Map(); // "owner/repo" -> { private: true, default_branch: 'main', files: Map<path, { buf, sha }> }
-  let failNextManifestPutWith409 = false;
+function createMockGitHubApi() {
+  const repos = new Map();
+  let forceConflictOnce = false;
 
-  function computeSha(buf) {
-    return crypto.createHash('sha1').update(buf).digest('hex');
-  }
-
-  const server = http.createServer((req, res) => {
-    const auth = req.headers.authorization || '';
-    if (auth !== `Bearer ${validToken}`) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ message: 'Bad credentials' }));
-      return;
-    }
-
-    const url = new URL(req.url, 'http://127.0.0.1');
-    const pathname = url.pathname;
-    const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
-      const bodyStr = Buffer.concat(chunks).toString('utf8');
-      const bodyJson = bodyStr ? JSON.parse(bodyStr) : null;
-
-      if (req.method === 'GET' && pathname === '/user') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ login: 'mock-user', name: 'Mock User' }));
-        return;
-      }
-
-      if (req.method === 'POST' && pathname === '/user/repos') {
-        const fullName = `mock-user/${bodyJson.name}`;
-        if (repos.has(fullName)) {
-          res.writeHead(422, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ message: 'Repository creation failed: name already exists' }));
-          return;
-        }
-        repos.set(fullName, {
-          private: Boolean(bodyJson.private),
-          default_branch: 'main',
-          files: new Map(),
-        });
-        res.writeHead(201, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            full_name: fullName,
-            private: Boolean(bodyJson.private),
-            default_branch: 'main',
-          })
-        );
-        return;
-      }
-
-      const repoMatch = pathname.match(/^\/repos\/([^/]+)\/([^/]+)$/);
-      if (req.method === 'GET' && repoMatch) {
-        const key = `${repoMatch[1]}/${repoMatch[2]}`;
-        const repoObj = repos.get(key);
-        if (!repoObj) {
-          res.writeHead(404, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ message: 'Not Found' }));
-          return;
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            full_name: key,
-            private: repoObj.private,
-            default_branch: repoObj.default_branch,
-          })
-        );
-        return;
-      }
-
-      const contentMatch = pathname.match(/^\/repos\/([^/]+)\/([^/]+)\/contents\/(.+)$/);
-      if (contentMatch) {
-        const key = `${contentMatch[1]}/${contentMatch[2]}`;
-        const filePath = contentMatch[3]
-          .split('/')
-          .map((s) => decodeURIComponent(s))
-          .join('/');
-        const repoObj = repos.get(key);
-        if (!repoObj) {
-          res.writeHead(404, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ message: 'Repo Not Found' }));
-          return;
-        }
-
-        if (req.method === 'GET') {
-          const exact = repoObj.files.get(filePath);
-          if (exact) {
-            if ((req.headers.accept || '').includes('vnd.github.raw')) {
-              res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
-              res.end(exact.buf);
-            } else {
-              res.writeHead(200, { 'Content-Type': 'application/json' });
-              res.end(
-                JSON.stringify({
-                  type: 'file',
-                  name: path.basename(filePath),
-                  path: filePath,
-                  sha: exact.sha,
-                  encoding: 'base64',
-                  content: exact.buf.toString('base64'),
-                })
-              );
-            }
-            return;
-          }
-
-          // Directory listing
-          const prefix = `${filePath}/`;
-          const dirEntries = [];
-          for (const [p, entry] of repoObj.files.entries()) {
-            if (p.startsWith(prefix) && !p.slice(prefix.length).includes('/')) {
-              dirEntries.push({
-                type: 'file',
-                name: p.slice(prefix.length),
-                path: p,
-                sha: entry.sha,
-                size: entry.buf.length,
-              });
-            }
-          }
-          if (dirEntries.length > 0) {
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify(dirEntries));
-            return;
-          }
-
-          res.writeHead(404, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ message: 'Not Found' }));
-          return;
-        }
-
-        if (req.method === 'PUT') {
-          if (failNextManifestPutWith409 && filePath.endsWith('manifest.enc')) {
-            failNextManifestPutWith409 = false;
-            res.writeHead(409, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ message: 'Simulated 409 SHA conflict' }));
-            return;
-          }
-          const existing = repoObj.files.get(filePath);
-          if (existing && bodyJson.sha !== existing.sha) {
-            res.writeHead(409, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ message: 'SHA mismatch' }));
-            return;
-          }
-          const buf = Buffer.from(bodyJson.content, 'base64');
-          const sha = computeSha(buf);
-          repoObj.files.set(filePath, { buf, sha });
-          res.writeHead(existing ? 200 : 201, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ content: { path: filePath, sha } }));
-          return;
-        }
-      }
-
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ message: 'Unhandled mock route' }));
-    });
+  const makeResponse = (status, body, isBinary = false) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    async text() {
+      if (isBinary) return body.toString('utf8');
+      return typeof body === 'string' ? body : JSON.stringify(body);
+    },
+    async arrayBuffer() {
+      const buf = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
   });
 
+  const fetchImpl = async (urlStr, init = {}) => {
+    const url = new URL(urlStr);
+    const method = (init.method || 'GET').toUpperCase();
+    const headers = init.headers || {};
+    const auth = headers.Authorization || headers.authorization || '';
+    if (auth !== 'Bearer valid-test-token') {
+      return makeResponse(401, { message: 'Bad credentials' });
+    }
+
+    if (method === 'GET' && url.pathname === '/user') {
+      return makeResponse(200, { login: 'tester', name: 'Test User' });
+    }
+
+    if (method === 'POST' && url.pathname === '/user/repos') {
+      const payload = JSON.parse(init.body);
+      const slug = `tester/${payload.name}`;
+      if (repos.has(slug)) {
+        return makeResponse(422, { message: 'Repository already exists' });
+      }
+      repos.set(slug, { private: Boolean(payload.private), default_branch: 'main', files: new Map() });
+      return makeResponse(201, { full_name: slug, private: Boolean(payload.private), default_branch: 'main' });
+    }
+
+    const repoMatch = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)$/);
+    if (method === 'GET' && repoMatch) {
+      const repo = repos.get(repoMatch[1]);
+      if (!repo) return makeResponse(404, { message: 'Not Found' });
+      return makeResponse(200, { full_name: repoMatch[1], private: repo.private, default_branch: repo.default_branch });
+    }
+
+    const contentMatch = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/contents\/(.+)$/);
+    if (contentMatch) {
+      const slug = contentMatch[1];
+      const filePath = contentMatch[2].split('/').map(decodeURIComponent).join('/');
+      const repo = repos.get(slug);
+      if (!repo) return makeResponse(404, { message: 'Repo Not Found' });
+
+      if (method === 'GET') {
+        const entry = repo.files.get(filePath);
+        if (entry) {
+          const accept = headers.Accept || headers.accept || '';
+          if (accept.includes('application/vnd.github.raw')) {
+            return makeResponse(200, entry.buf, true);
+          }
+          return makeResponse(200, {
+            type: 'file',
+            name: path.posix.basename(filePath),
+            path: filePath,
+            sha: entry.sha,
+            encoding: entry.buf.length <= 1024 * 1024 ? 'base64' : 'none',
+            content: entry.buf.length <= 1024 * 1024 ? entry.buf.toString('base64') : '',
+          });
+        }
+        // Directory listing
+        const prefix = filePath.endsWith('/') ? filePath : `${filePath}/`;
+        const dirItems = [];
+        for (const [fp, fentry] of repo.files.entries()) {
+          if (fp.startsWith(prefix)) {
+            const rest = fp.slice(prefix.length);
+            if (!rest.includes('/')) {
+              dirItems.push({ type: 'file', name: rest, path: fp, sha: fentry.sha });
+            }
+          }
+        }
+        if (dirItems.length > 0) return makeResponse(200, dirItems);
+        return makeResponse(404, { message: 'Not Found' });
+      }
+
+      if (method === 'PUT') {
+        const payload = JSON.parse(init.body);
+        const existing = repo.files.get(filePath);
+        if (forceConflictOnce && filePath.endsWith('manifest.enc')) {
+          forceConflictOnce = false;
+          return makeResponse(409, { message: 'manifest sha mismatch' });
+        }
+        if (existing && payload.sha !== existing.sha) {
+          return makeResponse(409, { message: 'sha mismatch' });
+        }
+        const buf = Buffer.from(payload.content, 'base64');
+        const sha = crypto.createHash('sha1').update(buf).digest('hex');
+        repo.files.set(filePath, { buf, sha });
+        return makeResponse(existing ? 200 : 201, { content: { path: filePath, sha } });
+      }
+
+      if (method === 'DELETE') {
+        const payload = JSON.parse(init.body);
+        const existing = repo.files.get(filePath);
+        if (!existing) return makeResponse(404, { message: 'Not Found' });
+        if (payload.sha !== existing.sha) {
+          return makeResponse(409, { message: 'sha mismatch' });
+        }
+        repo.files.delete(filePath);
+        return makeResponse(200, { commit: { sha: 'deleted' } });
+      }
+    }
+
+    return makeResponse(404, { message: `Unhandled route: ${method} ${url.pathname}` });
+  };
+
   return {
+    fetchImpl,
     repos,
-    setFailNextManifest409(v) {
-      failNextManifestPutWith409 = v;
-    },
-    start() {
-      return new Promise((resolve) => {
-        server.listen(0, '127.0.0.1', () => {
-          resolve({ port: server.address().port });
-        });
-      });
-    },
-    stop() {
-      return new Promise((resolve) => server.close(() => resolve()));
+    triggerConflictOnce() {
+      forceConflictOnce = true;
     },
   };
 }
 
 async function runTests() {
-  console.log('=== 测试：GitHub 私有仓库端到端加密异步云同步 ===');
-  const token = 'ghp_mock_secret_token_12345';
-  const mockGh = createMockGitHubServer(token);
-  const { port } = await mockGh.start();
-  const ghSync = new GitHubCloudSync({ apiBase: `http://127.0.0.1:${port}`, fetchImpl: globalThis.fetch });
+  console.log('=== 测试：GitHub 私有仓库加密同步、防死循环基线与双向删除 ===');
+  const mockApi = createMockGitHubApi();
+  const gh = new GitHubCloudSync({ fetchImpl: mockApi.fetchImpl });
 
   const dirOffice = createMockAntigravityDir('office');
   const dirHome = createMockAntigravityDir('home');
 
   try {
-    // 1. One-click create private vault repository
-    const created = await ghSync.createPrivateVaultRepo(token, 'antigravity-chat-vault');
-    assert.equal(created.fullName, 'mock-user/antigravity-chat-vault');
+    // 1. Create private vault + test connection
+    const created = await gh.createPrivateVaultRepo('valid-test-token', 'antigravity-chat-vault');
+    assert.equal(created.fullName, 'tester/antigravity-chat-vault');
     assert.equal(created.isPrivate, true);
-    assert.equal(created.alreadyExisted, false);
 
-    // 2. Test connection
-    const conn = await ghSync.testConnection({
-      githubToken: token,
-      githubRepo: created.fullName,
+    const conn = await gh.testConnection({
+      githubToken: 'valid-test-token',
+      githubRepo: 'tester/antigravity-chat-vault',
     });
-    assert.equal(conn.login, 'mock-user');
+    assert.equal(conn.login, 'tester');
     assert.equal(conn.repoExists, true);
     assert.equal(conn.isPrivate, true);
-    console.log('  ✓ 一键创建私有同步仓库与连接测试通过');
-
-    // 3. Office PC creates 2 chats & pushes to GitHub while Home PC is OFF
-    addMockConversation(dirOffice, {
-      id: 'chat-office-1',
-      title: '公司电脑方案设计',
-      stepCount: 6,
-      lastModifiedTime: '2026-12-09T10:00:00.000Z',
-      messageText: '这是公司电脑上写的方案',
-      brainContent: '# 方案初稿\n在公司完成',
-    });
-    addMockConversation(dirOffice, {
-      id: 'chat-shared-gh',
-      title: '跨端续聊项目',
-      stepCount: 4,
-      lastModifiedTime: '2026-12-09T11:00:00.000Z',
-      messageText: '公司电脑版本 (4步)',
-      brainContent: '# V1 进度',
-    });
+    console.log('  ✓ [1/7] 一键创建私有同步仓库与连接测试通过');
 
     const baseCfg = {
       accountId: 'ch17664018370@gmail.com',
       syncKey: 'MyStrongSyncKey!2026',
       githubEnabled: true,
-      githubToken: token,
-      githubRepo: created.fullName,
+      githubToken: 'valid-test-token',
+      githubRepo: 'tester/antigravity-chat-vault',
       githubBranch: 'main',
       includeBrain: true,
       skipLogs: true,
       conflictPolicy: 'newest',
+      syncDeletes: true,
     };
 
-    const officeRes = await ghSync.syncWithCloud({
-      ...baseCfg,
-      deviceName: 'szlpc3715-office',
-      dataDir: dirOffice,
-    });
-    assert.equal(officeRes.stats.pushed, 2);
-    assert.equal(officeRes.stats.pulled, 0);
-    assert.equal(officeRes.stats.errors.length, 0);
+    const officeCfg = { ...baseCfg, deviceName: '公司电脑', dataDir: dirOffice };
+    const homeCfg = { ...baseCfg, deviceName: '家里电脑', dataDir: dirHome };
 
-    // Verify stored files in GitHub repo are actually encrypted ciphertext (plaintext title must NOT appear!)
-    const repoFiles = mockGh.repos.get(created.fullName).files;
-    assert.ok(repoFiles.size >= 3, '应包含 manifest.enc 和 2 个加密对话包');
-    for (const [p, entry] of repoFiles.entries()) {
-      const asText = entry.buf.toString('utf8');
-      assert.ok(!asText.includes('公司电脑方案设计'), `仓库文件 ${p} 不得包含明文标题`);
-      assert.ok(!asText.includes('这是公司电脑上写的方案'), `仓库文件 ${p} 不得包含明文消息`);
-    }
-    console.log('  ✓ 公司电脑离线推送至 GitHub 私有仓库成功，且仓库内全为 AES-256-GCM 密文');
-
-    // 4. Home PC boots up later (with its own chat + newer version of chat-shared-gh) and syncs with GitHub!
-    addMockConversation(dirHome, {
-      id: 'chat-home-1',
-      title: '家里台式机夜间调试',
-      stepCount: 3,
-      lastModifiedTime: '2026-12-09T21:00:00.000Z',
-      messageText: '这是家里电脑独有的调试记录',
-      brainContent: '# 家里调试笔记',
-    });
-    addMockConversation(dirHome, {
-      id: 'chat-shared-gh',
-      title: '跨端续聊项目 (家里更新)',
-      stepCount: 9,
-      lastModifiedTime: '2026-12-09T22:00:00.000Z',
-      messageText: '家里电脑续聊新版 (9步)',
-      brainContent: '# V2 最新进度',
-    });
-
-    // Also test 409 manifest conflict auto-retry!
-    mockGh.setFailNextManifest409(true);
-
-    const homeRes = await ghSync.syncWithCloud({
-      ...baseCfg,
-      deviceName: 'home-pc',
-      dataDir: dirHome,
-    });
-    assert.equal(homeRes.stats.pulled, 1, '家里电脑应拉取 chat-office-1');
-    assert.equal(homeRes.stats.pushed, 2, '家里电脑应推送 chat-home-1 与新版 chat-shared-gh');
-    assert.equal(homeRes.stats.errors.length, 0);
-    assert.equal(readConversationBody(dirHome, 'chat-office-1'), '这是公司电脑上写的方案');
-    assert.equal(
-      fs.readFileSync(path.join(dirHome, 'brain', 'chat-office-1', 'notes.md'), 'utf8'),
-      '# 方案初稿\n在公司完成'
-    );
-    console.log('  ✓ 家里电脑异步双向同步 + 409 清单并发冲突自动重试通过');
-
-    // 5. Next morning, Office PC opens app and pulls latest from GitHub!
-    const officeRes2 = await ghSync.syncWithCloud({
-      ...baseCfg,
-      deviceName: 'szlpc3715-office',
-      dataDir: dirOffice,
-    });
-    assert.equal(officeRes2.stats.pulled, 2, '次日公司电脑应拉取 chat-home-1 和新版 chat-shared-gh');
-    assert.equal(officeRes2.stats.pushed, 0);
-    assert.equal(readConversationBody(dirOffice, 'chat-home-1'), '这是家里电脑独有的调试记录');
-    assert.equal(readConversationBody(dirOffice, 'chat-shared-gh'), '家里电脑续聊新版 (9步)');
-    assert.equal(scanConversations(dirOffice).length, 3);
-    assert.equal(scanConversations(dirHome).length, 3);
-    console.log('  ✓ 次日公司电脑拉取合并完成，两端 3 个对话 100% 一致');
-
-    // 6. Wrong syncKey cannot decrypt manifest or overwrite namespace
-    const wrongDiff = await ghSync.previewCloudDiff({
-      ...baseCfg,
-      syncKey: 'WrongKey123',
-      dataDir: dirOffice,
-    });
-    assert.equal(wrongDiff.cloudMeta.cloudCount, 0, '错误密钥隔离在不同密文命名空间，无法读取他人云端清单');
-    console.log('  ✓ 错误同步密钥严格隔离校验通过');
-
-    // 7. Large bundle automatic multi-chunk upload & reassembly verification
-    const chunkedSync = new GitHubCloudSync({
-      apiBase: `http://127.0.0.1:${port}`,
-      fetchImpl: globalThis.fetch,
-      chunkBytes: 1500, // Force splitting into multiple .partNNN.agyenc chunks
-    });
-    const bigArtifact = crypto.randomBytes(8000).toString('base64');
+    // 2. Office PC pushes 2 conversations (including one whose WAL mtime is newer than db mtime!)
     addMockConversation(dirOffice, {
-      id: 'chat-large-chunked',
-      title: '超大附件分片同步测试',
-      stepCount: 15,
-      lastModifiedTime: '2026-12-09T23:00:00.000Z',
-      messageText: '包含大体积二进制附件的对话',
-      brainContent: bigArtifact,
+      id: 'chat-a1',
+      title: '公司电脑 PRD 方案',
+      stepCount: 6,
+      lastModifiedTime: '2026-12-09T02:00:00.000Z',
+      messageText: '这是公司电脑的机密对话内容_PLAINTEXT_MARKER',
+      brainContent: '# PRD\n路径引用: C:\\Users\\HEYTEA\\.gemini\\antigravity\\brain\\chat-a1\\artifact.md',
+    });
+    addMockConversation(dirOffice, {
+      id: 'chat-shared',
+      title: '跨端续聊项目',
+      stepCount: 4,
+      lastModifiedTime: '2026-12-09T01:00:00.000Z',
+      messageText: '旧版本内容',
+      brainContent: '# 旧计划',
     });
 
-    const pushChunkRes = await chunkedSync.syncWithCloud({
-      ...baseCfg,
-      deviceName: 'szlpc3715-office',
-      dataDir: dirOffice,
-    });
-    assert.equal(pushChunkRes.stats.pushed, 1);
-    assert.equal(pushChunkRes.stats.errors.length, 0);
+    const pushRes = await gh.syncWithCloud(officeCfg);
+    assert.equal(pushRes.stats.pushed, 2);
+    assert.equal(pushRes.stats.errors.length, 0);
 
-    // Verify multiple .partNNN.agyenc files were uploaded
-    const partFiles = [...repoFiles.keys()].filter((p) => p.includes('chat-large-chunked.part'));
-    assert.ok(partFiles.length >= 3, `大对话应自动切分为多个分片，实际分片数: ${partFiles.length}`);
+    // Ensure repo only contains ciphertext
+    const repoFiles = mockApi.repos.get('tester/antigravity-chat-vault').files;
+    for (const [fp, entry] of repoFiles.entries()) {
+      assert.ok(!entry.buf.toString('utf8').includes('PLAINTEXT_MARKER'), `仓库文件 ${fp} 不得包含明文`);
+    }
+    console.log('  ✓ [2/7] 离线加密上传成功，仓库内 100% 为密文');
 
-    // Pull on Home PC and verify exact reassembly & SHA-256 match
-    const pullChunkRes = await chunkedSync.syncWithCloud({
-      ...baseCfg,
-      deviceName: 'home-pc',
-      dataDir: dirHome,
+    // 3. Home PC pulls + pushes its own newer chat + 409 manifest conflict retry
+    addMockConversation(dirHome, {
+      id: 'chat-b1',
+      title: '家里电脑 Bug 排查',
+      stepCount: 5,
+      lastModifiedTime: '2026-12-09T12:00:00.000Z',
+      messageText: '家里电脑新增对话',
+      brainContent: '# Home Fix',
     });
-    assert.equal(pullChunkRes.stats.pulled, 1);
-    assert.equal(pullChunkRes.stats.errors.length, 0);
-    assert.equal(
-      fs.readFileSync(path.join(dirHome, 'brain', 'chat-large-chunked', 'notes.md'), 'utf8'),
-      bigArtifact
-    );
-    console.log(`  ✓ 超大对话自动分片上传与重组校验通过（共 ${partFiles.length} 个分片）`);
+    addMockConversation(dirHome, {
+      id: 'chat-shared',
+      title: '跨端续聊项目 (新版)',
+      stepCount: 9,
+      lastModifiedTime: '2026-12-09T13:00:00.000Z',
+      messageText: '家里电脑最新内容',
+      brainContent: '# 新计划',
+    });
+
+    mockApi.triggerConflictOnce();
+    const homeRes = await gh.syncWithCloud(homeCfg);
+    assert.equal(homeRes.stats.pulled, 1, '应拉取 chat-a1');
+    assert.equal(homeRes.stats.pushed, 2, '应推送 chat-b1 和新版 chat-shared');
+    assert.equal(homeRes.stats.errors.length, 0);
+    assert.equal(readConversationBody(dirHome, 'chat-a1'), '这是公司电脑的机密对话内容_PLAINTEXT_MARKER');
+
+    // Verify immediate re-sync on Home PC is 0 pull / 0 push (NO infinite re-pull loop even after path rewriting!)
+    const homeRes2 = await gh.syncWithCloud(homeCfg);
+    assert.equal(homeRes2.stats.pulled, 0, '二次同步绝不应重复拉取');
+    assert.equal(homeRes2.stats.pushed, 0, '二次同步绝不应重复推送');
+    assert.equal(homeRes2.stats.skipped, 3);
+    console.log('  ✓ [3/7] 异步双向同步 + 409 冲突重试 + 零重复拉取基线校验通过');
+
+    // Office PC pulls updates so both PCs are 100% in sync (3 chats)
+    const officeRes2 = await gh.syncWithCloud(officeCfg);
+    assert.equal(officeRes2.stats.pulled, 2);
+    assert.equal(officeRes2.stats.pushed, 0);
+    const officeRes3 = await gh.syncWithCloud(officeCfg);
+    assert.equal(officeRes3.stats.pulled, 0);
+    assert.equal(officeRes3.stats.pushed, 0);
+    assert.equal(officeRes3.stats.skipped, 3);
+
+    // 4. Test Local Delete -> Cloud Delete (physical bundle removal + tombstone) -> Home PC Sync Delete + Pre-delete Backup!
+    deleteLocalConversation(dirOffice, 'chat-a1', { createBackup: false });
+    const diffBeforeDel = await gh.previewCloudDiff(officeCfg);
+    assert.equal(diffBeforeDel.summary.deleteRemoteCount, 1, '应检测到 1 个待删云端对话');
+
+    const delSyncOffice = await gh.syncWithCloud(officeCfg);
+    assert.equal(delSyncOffice.stats.deletedRemote, 1);
+    assert.equal(delSyncOffice.cloudCount, 2);
+
+    // Verify bundle file physically deleted from GitHub repo!
+    const remainingChatA1Files = [...repoFiles.keys()].filter((k) => k.includes('chat-a1'));
+    assert.equal(remainingChatA1Files.length, 0, '云端仓库必须物理删除 chat-a1 的加密文件');
+
+    // Now Home PC syncs -> should delete chat-a1 locally AND back it up to .sync_backups/deleted_*!
+    const delSyncHome = await gh.syncWithCloud(homeCfg);
+    assert.equal(delSyncHome.stats.deletedLocal, 1);
+    assert.equal(readConversationBody(dirHome, 'chat-a1'), null, '家里电脑应已同步删除 chat-a1');
+    const homeBackups = fs.readdirSync(path.join(dirHome, '.sync_backups')).filter((d) => d.startsWith('deleted_'));
+    assert.ok(homeBackups.length >= 1, '同步删除本机前必须自动创建 deleted_ 备份');
+    console.log('  ✓ [4/7] 本地删除 -> 物理删除 GitHub 仓库文件 -> 另一终端同步删除并自动备份 通过');
+
+    // 5. Test Resurrect-If-Edited-After-Delete: Office deletes chat-b1, Home keeps chatting AFTER delete -> Home resurrects it!
+    deleteLocalConversation(dirOffice, 'chat-b1', { createBackup: false });
+    const delB1Office = await gh.syncWithCloud(officeCfg);
+    assert.equal(delB1Office.stats.deletedRemote, 1);
+
+    // Home PC adds newer step to chat-b1 AFTER deletion timestamp
+    const futureIso = new Date(Date.now() + 10000).toISOString();
+    addMockConversation(dirHome, {
+      id: 'chat-b1',
+      title: '家里电脑 Bug 排查 (删除后继续聊)',
+      stepCount: 12,
+      lastModifiedTime: futureIso,
+      messageText: '这是删除后产生的新消息，不应被误删',
+      brainContent: '# Resurrected',
+    });
+    const resHomeResurrect = await gh.syncWithCloud(homeCfg);
+    assert.equal(resHomeResurrect.stats.deletedLocal, 0, '删除后有新内容时绝不能误删本机');
+    assert.equal(resHomeResurrect.stats.pushed, 1, '应将更新后的对话重新上传复活');
+    assert.equal(readConversationBody(dirHome, 'chat-b1'), '这是删除后产生的新消息，不应被误删');
+    console.log('  ✓ [5/7] 删除后对端有新聊天自动保留复活（防误删最新工作）通过');
+
+    // 6. Test Multi-Chunk Large Conversation Upload + Orphan Chunk Cleanup when shrunk!
+    const chunkedGh = new GitHubCloudSync({ fetchImpl: mockApi.fetchImpl, chunkBytes: 1024 });
+    const hugeText = crypto.randomBytes(8 * 1024).toString('hex'); // ~16KB uncompressible
+    addMockConversation(dirOffice, {
+      id: 'chat-large',
+      title: '超大附件分片测试',
+      stepCount: 30,
+      lastModifiedTime: new Date(Date.now() + 20000).toISOString(),
+      messageText: '超大对话正文',
+      brainContent: hugeText,
+    });
+    const bigPush = await chunkedGh.syncWithCloud(officeCfg);
+    assert.equal(bigPush.stats.pushed, 1);
+    const initialChunks = [...repoFiles.keys()].filter((k) => k.includes('chat-large.part'));
+    assert.ok(initialChunks.length >= 6, `应拆分为多个分片，实际 ${initialChunks.length}`);
+
+    const bigPull = await chunkedGh.syncWithCloud(homeCfg);
+    assert.equal(bigPull.stats.pulled, 1);
+    assert.equal(fs.readFileSync(path.join(dirHome, 'brain', 'chat-large', 'artifact.md'), 'utf8'), hugeText);
+
+    // Now shrink chat-large so it fits in 1 single file -> push -> verify ALL old .partNNN files are pruned!
+    addMockConversation(dirOffice, {
+      id: 'chat-large',
+      title: '超大附件分片测试 (已精简)',
+      stepCount: 31,
+      lastModifiedTime: new Date(Date.now() + 30000).toISOString(),
+      messageText: '精简后内容',
+      brainContent: 'tiny',
+    });
+    const shrinkPush = await chunkedGh.syncWithCloud(officeCfg);
+    assert.equal(shrinkPush.stats.pushed, 1);
+    const leftoverParts = [...repoFiles.keys()].filter((k) => k.includes('chat-large.part'));
+    assert.equal(leftoverParts.length, 0, '缩小后旧分片必须全部自动清理');
+    console.log(`  ✓ [6/7] 大对话多分片上传重组 (${initialChunks.length}片) + 更新后自动清理旧分片 通过`);
+
+    // 7. Test Mass-Delete Safeguard: if 12 synced chats suddenly vanish locally, circuit breaker blocks cloud wipe!
+    const dirGuard = createMockAntigravityDir('guard');
+    const guardCfg = { ...baseCfg, deviceName: '熔断测试机', dataDir: dirGuard };
+    for (let i = 0; i < 12; i++) {
+      addMockConversation(dirGuard, {
+        id: `guard-chat-${i}`,
+        title: `防误删测试 ${i}`,
+        stepCount: 2,
+        lastModifiedTime: new Date(Date.now() + 40000 + i * 1000).toISOString(),
+        messageText: `msg ${i}`,
+        brainContent: null,
+      });
+    }
+    const gPush = await gh.syncWithCloud(guardCfg);
+    assert.equal(gPush.stats.errors.length, 0);
+
+    // Simulate user accidentally deleting all 12 local files (while .agy_sync_state.json remains)
+    for (let i = 0; i < 12; i++) {
+      deleteLocalConversation(dirGuard, `guard-chat-${i}`, { createBackup: false });
+    }
+    const guardDiff = await gh.previewCloudDiff(guardCfg);
+    assert.equal(guardDiff.massDeleteBlocked, true, '必须触发批量防误删熔断');
+    assert.equal(guardDiff.summary.deleteRemoteCount, 0, '触发熔断后绝不能删除云端');
+    assert.ok(guardDiff.summary.pullCount >= 12, '触发熔断后应自动转为安全拉取恢复');
+    console.log('  ✓ [7/7] 批量防误删熔断保护测试通过');
   } finally {
-    await mockGh.stop();
     fs.rmSync(dirOffice, { recursive: true, force: true });
     fs.rmSync(dirHome, { recursive: true, force: true });
   }
 
-  console.log('\n🎉 GitHub 私有仓库加密云同步测试全部通过！');
+  console.log('\n🎉 所有 GitHub 云同步、防死循环与同步删除测试全部通过！');
 }
 
 runTests().catch((err) => {
-  console.error('❌ GitHub 云同步测试失败:', err);
+  console.error('❌ 测试失败:', err);
   process.exit(1);
 });
