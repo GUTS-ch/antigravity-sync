@@ -396,6 +396,48 @@ async function runTests() {
     });
     assert.equal(wrongDiff.cloudMeta.cloudCount, 0, '错误密钥隔离在不同密文命名空间，无法读取他人云端清单');
     console.log('  ✓ 错误同步密钥严格隔离校验通过');
+
+    // 7. Large bundle automatic multi-chunk upload & reassembly verification
+    const chunkedSync = new GitHubCloudSync({
+      apiBase: `http://127.0.0.1:${port}`,
+      fetchImpl: globalThis.fetch,
+      chunkBytes: 1500, // Force splitting into multiple .partNNN.agyenc chunks
+    });
+    const bigArtifact = crypto.randomBytes(8000).toString('base64');
+    addMockConversation(dirOffice, {
+      id: 'chat-large-chunked',
+      title: '超大附件分片同步测试',
+      stepCount: 15,
+      lastModifiedTime: '2026-12-09T23:00:00.000Z',
+      messageText: '包含大体积二进制附件的对话',
+      brainContent: bigArtifact,
+    });
+
+    const pushChunkRes = await chunkedSync.syncWithCloud({
+      ...baseCfg,
+      deviceName: 'szlpc3715-office',
+      dataDir: dirOffice,
+    });
+    assert.equal(pushChunkRes.stats.pushed, 1);
+    assert.equal(pushChunkRes.stats.errors.length, 0);
+
+    // Verify multiple .partNNN.agyenc files were uploaded
+    const partFiles = [...repoFiles.keys()].filter((p) => p.includes('chat-large-chunked.part'));
+    assert.ok(partFiles.length >= 3, `大对话应自动切分为多个分片，实际分片数: ${partFiles.length}`);
+
+    // Pull on Home PC and verify exact reassembly & SHA-256 match
+    const pullChunkRes = await chunkedSync.syncWithCloud({
+      ...baseCfg,
+      deviceName: 'home-pc',
+      dataDir: dirHome,
+    });
+    assert.equal(pullChunkRes.stats.pulled, 1);
+    assert.equal(pullChunkRes.stats.errors.length, 0);
+    assert.equal(
+      fs.readFileSync(path.join(dirHome, 'brain', 'chat-large-chunked', 'notes.md'), 'utf8'),
+      bigArtifact
+    );
+    console.log(`  ✓ 超大对话自动分片上传与重组校验通过（共 ${partFiles.length} 个分片）`);
   } finally {
     await mockGh.stop();
     fs.rmSync(dirOffice, { recursive: true, force: true });
