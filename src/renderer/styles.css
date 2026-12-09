@@ -723,3 +723,8 @@ select:focus {
   border-color: rgba(239, 68, 68, 0.35);
   color: #fca5a5;
 }
+
+.badge-delete {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+}

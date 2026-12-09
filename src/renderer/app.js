@@ -225,9 +225,17 @@ function renderConversations() {
   $('convCountBadge').textContent = String(state.manifest.length);
 
   if (state.diffPlan && state.selectedDiffPeerId) {
-    const { summary, mergedView } = state.diffPlan;
+    const { summary, mergedView, massDeleteBlocked } = state.diffPlan;
     const label = state.selectedDiffPeerId === 'github-cloud' ? 'GitHub 云端差异对比' : '对端差异对比';
-    $('convSubTitle').textContent = `${label}：共 ${summary.total} 个对话（待推送 ${summary.pushCount} · 待拉取 ${summary.pullCount} · 已一致 ${summary.inSyncCount}）`;
+    const statParts = [
+      `待推送 ${summary.pushCount || 0}`,
+      `待拉取 ${summary.pullCount || 0}`,
+    ];
+    if (summary.deleteRemoteCount > 0) statParts.push(`删云端 ${summary.deleteRemoteCount}`);
+    if (summary.deleteLocalCount > 0) statParts.push(`删本机 ${summary.deleteLocalCount}`);
+    statParts.push(`已一致 ${summary.inSyncCount || 0}`);
+    const guardNote = massDeleteBlocked ? ' ｜ ⚠️ 已触发防误删保护' : '';
+    $('convSubTitle').textContent = `${label}：共 ${summary.total} 个对话（${statParts.join(' · ')}）${guardNote}`;
 
     if (mergedView.length === 0) {
       tbody.innerHTML = '<tr><td colspan="5" class="muted center">双方暂无对话记录</td></tr>';
@@ -250,6 +258,12 @@ function renderConversations() {
         } else if (item.action === 'update_pull') {
           badgeCls = 'badge-pull';
           badgeTxt = '↓ 拉取更新';
+        } else if (item.action === 'delete_remote') {
+          badgeCls = 'badge-delete';
+          badgeTxt = '🗑️ 删云端';
+        } else if (item.action === 'delete_local') {
+          badgeCls = 'badge-delete';
+          badgeTxt = '🗑️ 删本机';
         }
         return `
           <tr>
@@ -321,6 +335,7 @@ function populateSettings(cfg) {
   $('cfgGithubRepo').value = cfg.githubRepo || '';
   $('cfgGithubBranch').value = cfg.githubBranch || 'main';
   $('cfgGithubAutoSync').checked = Boolean(cfg.githubAutoSyncOnStart);
+  $('cfgSyncDeletes').checked = cfg.syncDeletes !== false;
 
   $('cfgRelayUrl').value = cfg.relayUrl || '';
   $('cfgListenPort').value = cfg.listenPort || 19527;
@@ -487,6 +502,7 @@ async function init() {
       githubRepo: $('cfgGithubRepo').value.trim(),
       githubBranch: $('cfgGithubBranch').value.trim() || 'main',
       githubAutoSyncOnStart: $('cfgGithubAutoSync').checked,
+      syncDeletes: $('cfgSyncDeletes').checked,
       relayUrl: $('cfgRelayUrl').value.trim(),
       listenPort: Number($('cfgListenPort').value) || 19527,
       enableLanDiscovery: $('cfgEnableLan').checked,

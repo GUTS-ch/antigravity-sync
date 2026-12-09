@@ -26,7 +26,7 @@
           </svg>
         </div>
         <div>
-          <div class="brand-title">Antigravity Sync <span class="ver-pill">v1.2.1</span></div>
+          <div class="brand-title">Antigravity Sync <span class="ver-pill">v1.2.2</span></div>
           <div class="brand-sub" id="subtitleText">未登录同步账号</div>
         </div>
       </div>
@@ -270,10 +270,14 @@
                 <button class="btn btn-ghost" id="btnCreateGithubVault">✨ 一键创建私有同步仓库</button>
               </div>
               <div class="gh-test-result hidden" id="ghTestResult"></div>
-              <div class="checkbox-row">
+              <div class="checkbox-col">
                 <label class="switch-label">
                   <input type="checkbox" id="cfgGithubAutoSync" />
                   <span>每次启动软件时自动与 GitHub 云端同步一次</span>
+                </label>
+                <label class="switch-label">
+                  <input type="checkbox" id="cfgSyncDeletes" checked />
+                  <span>同步删除：本地删除对话后，同步删除 GitHub 仓库与其他终端的对应对话（删除前自动备份至 .sync_backups，含防误删保护）</span>
                 </label>
               </div>
             </div>
