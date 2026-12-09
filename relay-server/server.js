@@ -8,7 +8,7 @@ const { WebSocketServer } = require('ws');
  * - Routes end-to-end encrypted RPC packets between online terminals under the same account.
  */
 function createRelayServer(options = {}) {
-  const port = Number(options.port || process.env.PORT || 19529);
+  const port = options.port !== undefined && options.port !== null ? Number(options.port) : Number(process.env.PORT || 19529);
   const host = options.host || process.env.HOST || '0.0.0.0';
   const onLog = typeof options.onLog === 'function' ? options.onLog : (msg) => console.log(`[Relay] ${msg}`);
 
