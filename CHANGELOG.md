@@ -1,5 +1,17 @@
 # Changelog
 
+## [v1.2.0] - 2026-12-09
+### Added
+- **内置 GitHub 私有仓库端到端加密云端同步** (`src/core/githubSync.js`)：
+  - 纯 GitHub REST API 通信，**免装 Git**，在 Electron 主进程自动兼容 Windows 系统代理（如 FlClash）。
+  - 所有对话包与索引清单均先在本地使用 **AES-256-GCM** 加密后再上传，彻底解决**公司电脑 ↔ 家里电脑跨网络、不同时开机**的异步同步痛点。
+  - 支持 **「✨ 一键创建私有同步仓库」**、**「🔍 测试连接」**、**「🔍 云端差异对比」**、**「☁️ 立即双向同步」** 以及可选的「启动软件时自动与 GitHub 云端同步一次」。
+  - 顶部「⚡ 一键全部同步」与系统托盘菜单均已集成 GitHub 云端同步。
+- **新增 GitHub 云端同步端到端测试** (`test/github-sync.test.js`)：使用本地 Mock GitHub REST API 验证跨终端异步加密推送、拉取、冲突合并、密钥隔离与 409 并发重试。
+
+### Fixed
+- 修复重启软件后，之前开启的「内嵌中继服务器 (`embeddedRelayEnabled`)」未自动恢复启动的问题。
+
 ## [v1.1.0] - 2026-12-08
 ### Added
 - **Protobuf 二进制安全路径重映射引擎** (`src/core/pathRewriter.js`)：跨不同 Windows 用户名终端同步时，自动将 `.db`、`.pbtxt`、`brain/` 文本及 `conversation_summaries.db` 中的旧机绝对路径重映射为本机真实路径，彻底解决同步后网页/附件打不开的问题。

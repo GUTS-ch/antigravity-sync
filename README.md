@@ -5,12 +5,12 @@
 <h1 align="center">Antigravity Sync</h1>
 
 <p align="center">
-  <strong>多终端 Antigravity 聊天记录一键同步工具（同账号在线发现 · 端到端加密 · 跨用户名路径自动修复）</strong>
+  <strong>多终端 Antigravity 聊天记录一键同步工具（GitHub 私有仓库加密云同步 · 同账号在线发现 · 跨用户名路径自动修复）</strong>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square&logo=windows" alt="Platform" />
-  <img src="https://img.shields.io/badge/Version-v1.1.0-3B82F6?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-v1.2.0-3B82F6?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Encryption-AES--256--GCM-10B981?style=flat-square" alt="Encryption" />
   <img src="https://img.shields.io/badge/License-MIT-8B5CF6?style=flat-square" alt="License" />
 </p>
@@ -27,9 +27,10 @@
 
 ## 🚀 核心特性
 
-- **双模同账号在线发现**
-  - **局域网零配置直连（默认开启）**：同一 Wi-Fi / 路由器下的终端通过 HMAC 签名 UDP 广播在 3 秒内自动发现彼此，直接建立高速局域网加密通道。
-  - **跨公网中继模式（可选）**：附带轻量级中继服务端 [`relay-server/server.js`](./relay-server/server.js)，部署到任意云服务器/NAS（或软件内一键启动本机中继）即可实现公司电脑 ↔ 家里电脑跨网实时同步。
+- **三模全场景同步（云端异步 + 局域网直连 + 中继）**
+  - **☁️ GitHub 私有仓库云端同步（v1.2 新增，跨网推荐）**：纯 HTTPS API 直连，**免装 Git**、自动兼容系统代理（如 FlClash）。所有对话先在本地用同步密钥做 AES-256-GCM 加密再上传，**无需两台电脑同时开机**（公司下班前推送，回家开机随时拉取），内置「✨ 一键创建私有同步仓库」与「🔍 云端差异对比」。
+  - **📡 局域网零配置直连**：同一 Wi-Fi / 路由器下的终端通过 HMAC 签名 UDP 广播在 3 秒内自动发现彼此，直接建立高速局域网加密通道。
+  - **🌐 跨公网中继模式（可选）**：附带轻量级中继服务端 [`relay-server/server.js`](./relay-server/server.js)，部署到任意云服务器/NAS（或软件内一键启动本机中继）即可跨网实时同步。
 - **端到端加密（E2EE）**
   - 基于 `scrypt` 密钥派生与 **AES-256-GCM** 认证加密。中继服务器与局域网广播仅见账号哈希指纹，无法获取明文密钥或解密任何聊天数据。
 - **二进制安全的跨设备路径自动重映射**
@@ -50,9 +51,9 @@
 
 ```mermaid
 flowchart LR
-    A["终端 A (Antigravity)<br/>C:\Users\UserA\.gemini\antigravity"] <-->|"LAN 直连 (UDP 发现 + HTTP AES-GCM)"| B["终端 B (Antigravity)<br/>C:\Users\UserB\.gemini\antigravity"]
-    A <-->|"跨公网 E2EE WebSocket"| R["轻量中继服务器<br/>relay-server (仅转发密文)"]
-    R <-->|"跨公网 E2EE WebSocket"| B
+    A["终端 A (公司电脑)<br/>C:\Users\UserA\.gemini\antigravity"] <-->|"HTTPS AES-256-GCM 密文"| G["GitHub 私有仓库<br/>(异步云端 · 无需同时开机)"]
+    G <-->|"HTTPS AES-256-GCM 密文"| B["终端 B (家里电脑)<br/>C:\Users\UserB\.gemini\antigravity"]
+    A <-->|"LAN 直连 / 自建中继"| B
 ```
 
 ---
@@ -60,9 +61,17 @@ flowchart LR
 ## 📦 快速开始
 
 ### 1. 下载便携版（推荐）
-前往本仓库的 **[Releases](../../releases)** 页面下载最新的 `Antigravity-Sync-1.1.0-Portable.exe`，无需安装 Node.js 或 Python，双击即可运行。
+前往本仓库的 **[Releases](../../releases)** 页面下载最新的 `Antigravity-Sync-1.2.0-Portable.exe`，无需安装 Node.js 或 Python，双击即可运行。
 
-### 2. 多终端配对同步
+### 2. 跨网络异步同步（推荐：GitHub 私有仓库）
+1. 打开 **Antigravity Sync**，先登录你的「同步账号」与「同步密钥」（多台电脑保持完全一致）。
+2. 进入 **「账号与设置 → 2. GitHub 私有仓库云端同步」**：
+   - 填入你的 GitHub Personal Access Token（Classic PAT 勾选 `repo`，或 Fine-grained PAT 开启 Contents 读写）。
+   - 点击 **「✨ 一键创建私有同步仓库」**（或在另一台电脑直接填入已创建的 `用户名/antigravity-chat-vault`）。
+   - 勾选启用后点击底部 **「💾 保存并上线」**。
+3. 回到主页即可点击 **「☁️ 立即双向同步」** 或顶部 **「⚡ 一键全部同步」**！
+
+### 3. 局域网实时同步
 1. 在两台 Windows 电脑上分别打开 **Antigravity Sync**。
 2. 输入**完全一致**的「同步账号」与「同步密钥」，并设置各自的设备名称（如 `办公室电脑`、`家里台式机`）。
 3. 点击 **「🚀 登录并上线发现」**。
@@ -96,9 +105,10 @@ npm install
 # 启动桌面端开发运行
 npm start
 
-# 运行自动化测试（Protobuf 路径重写测试 + 端到端双向同步测试）
+# 运行自动化测试（Protobuf 路径重写 + 端到端双向同步 + GitHub 云端加密同步）
 node test/path-rewriter.test.js
 node test/e2e-sync.test.js
+node test/github-sync.test.js
 
 # 打包 Windows x64 独立便携 exe
 npm run build:win
@@ -118,6 +128,7 @@ antigravity-sync/
 │   │   ├── antigravityStore.js # Antigravity 数据扫描、VACUUM 快照与安全合并
 │   │   ├── crypto.js           # scrypt 密钥派生 + AES-256-GCM 端到端加密
 │   │   ├── diffEngine.js       # 双向增量差异比对与冲突策略
+│   │   ├── githubSync.js       # GitHub 私有仓库 REST API 端到端加密云同步
 │   │   ├── pathRewriter.js     # Protobuf 二进制安全路径重映射与一键修复
 │   │   └── syncNode.js         # 局域网 UDP 发现 + HTTP/Relay 双模同步节点
 │   ├── renderer/               # Electron 桌面端前端界面
@@ -126,6 +137,7 @@ antigravity-sync/
 │   └── preload.js              # 安全 IPC 桥接
 └── test/
     ├── e2e-sync.test.js        # 端到端同步自动化测试
+    ├── github-sync.test.js     # GitHub 私有仓库云同步测试
     └── path-rewriter.test.js   # Protobuf 路径重写与完整性测试
 ```
 

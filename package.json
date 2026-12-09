@@ -1,12 +1,12 @@
 {
   "name": "antigravity-sync",
-  "version": "1.1.0",
-  "description": "Antigravity 多终端聊天文件一键同步软件（同账号在线发现 + 端到端加密双模同步）",
+  "version": "1.2.0",
+  "description": "Antigravity 多终端聊天文件一键同步软件（GitHub 私有仓库加密云同步 + 局域网直连 + 中继三模同步）",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
     "relay": "node relay-server/server.js",
-    "test": "node test/e2e-sync.test.js",
+    "test": "node test/e2e-sync.test.js && node test/github-sync.test.js",
     "build:win": "electron-builder --win portable --x64",
     "build:dir": "electron-builder --win dir --x64"
   },
