@@ -1,5 +1,11 @@
 # Changelog
 
+## [v1.2.1] - 2026-12-09
+### Fixed
+- **修复大体积对话上传 GitHub 报 `400 Bad Request` 的问题** (`src/core/githubSync.js`)：
+  - 新增 **4 MB 自动分片加密上传与拉取重组机制**（单对话最高支持 300 MB，彻底绕过 GitHub REST API 单次请求体体积上限）。
+  - 所有分片拉取合并后均执行 **SHA-256 完整性校验**，并新增瞬时网络错误 / 5xx / 429 自动重试。
+
 ## [v1.2.0] - 2026-12-09
 ### Added
 - **内置 GitHub 私有仓库端到端加密云端同步** (`src/core/githubSync.js`)：
