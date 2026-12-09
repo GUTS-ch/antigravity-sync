@@ -1,32 +1,43 @@
 # Changelog
 
+## [v1.2.2] - 2026-12-09
+### Added
+- **本地同步状态账本（`.agy_sync_state.json`）** (`src/core/syncStateStore.js`)：记录每个对话上次同步的云端密文 SHA-256 与本机落盘哈希，彻底根治因 SQLite `VACUUM INTO` 压缩、WAL 时间戳或跨用户名路径重写导致的“反复重复拉取”死循环。
+- **双向同步删除与防误删保护**：
+  - 本地删除对话后，同步时自动清理 GitHub 仓库中对应的所有加密包/分片文件，并在加密清单写入软删除墓碑（Tombstone）；
+  - 其他终端同步时自动同步删除本地对应对话（删除前自动备份至 `.sync_backups/deleted_*`）；若另一台电脑在删除后又继续产生了新消息，则自动保留新内容不误删；
+  - 内置防误删熔断保护（账本绑定于数据目录内部，且单次待删云端 ≥10 个并超过 50% 时自动熔断转为安全拉取）。
+- **旧分片孤儿清理与阶段性 Checkpoint**：更新大对话时自动清理云端不再需要的旧分片文件，且每上传 5 个对话或单个大对话自动提交一次清单 Checkpoint，断网不丢进度。
+
+### Fixed
+- 修复 `exportConversationBundle` 未保存 `effectiveLastModifiedMs` 导致导入后 `.db` 时间戳与云端清单脱节、引发无限重复拉取的根因 Bug。
+- 修复 `rewriteBrainTextFiles()` 和 `repairLocalDataDirPaths()` 改写文本/数据库后未还原原文件 `mtime` 导致时间戳被刷新的问题。
+- 修复 `snapshotSqliteDb` 在数据库被 Antigravity 占用时直接回退读取未合并 `-wal` 的旧 `.db` 的隐患，改为临时目录复制 `.db + .db-wal + .db-shm` 并执行 WAL checkpoint。
+- 修复 `fetch` 无单请求超时导致代理抖动时卡死转圈的问题，增加 60 秒单请求超时、3 次退避重试与 409 SHA 冲突自动重拉，并优化 `401 / 403 / 404` 及文件被 Antigravity 占用 (`EBUSY`) 时的中文诊断提示。
+- 修复 `conversation_summaries.db` 锁冲突合并失败被静默忽略的问题，改为最多 5 次退避重试并在失败时输出明确日志告警。
+- 修复本机监听端口意外设为 `19529` 与内嵌中继端口冲突的问题（保存时自动校正为 `19527`）。
+
 ## [v1.2.1] - 2026-12-09
 ### Fixed
-- **修复大体积对话上传 GitHub 报 `400 Bad Request` 的问题** (`src/core/githubSync.js`)：
-  - 新增 **4 MB 自动分片加密上传与拉取重组机制**（单对话最高支持 300 MB，彻底绕过 GitHub REST API 单次请求体体积上限）。
-  - 所有分片拉取合并后均执行 **SHA-256 完整性校验**，并新增瞬时网络错误 / 5xx / 429 自动重试。
+- 修复大体积对话上传 GitHub 报 `400 Bad Request` 的问题：新增 **4 MB 自动分片加密上传与拉取重组机制**（单对话最高支持 300 MB），并增加 SHA-256 完整性校验与瞬时网络错误自动重试。
 
 ## [v1.2.0] - 2026-12-09
 ### Added
-- **内置 GitHub 私有仓库端到端加密云端同步** (`src/core/githubSync.js`)：
-  - 纯 GitHub REST API 通信，**免装 Git**，在 Electron 主进程自动兼容 Windows 系统代理（如 FlClash）。
-  - 所有对话包与索引清单均先在本地使用 **AES-256-GCM** 加密后再上传，彻底解决**公司电脑 ↔ 家里电脑跨网络、不同时开机**的异步同步痛点。
-  - 支持 **「✨ 一键创建私有同步仓库」**、**「🔍 测试连接」**、**「🔍 云端差异对比」**、**「☁️ 立即双向同步」** 以及可选的「启动软件时自动与 GitHub 云端同步一次」。
-  - 顶部「⚡ 一键全部同步」与系统托盘菜单均已集成 GitHub 云端同步。
-- **新增 GitHub 云端同步端到端测试** (`test/github-sync.test.js`)：使用本地 Mock GitHub REST API 验证跨终端异步加密推送、拉取、冲突合并、密钥隔离与 409 并发重试。
+- **内置 GitHub 私有仓库端到端加密云端同步** (`src/core/githubSync.js`)：纯 GitHub REST API 直连，免装 Git，自动兼容 Windows 系统代理（如 FlClash），支持跨网络、不同时开机的异步双向同步。
+- 主界面新增 GitHub 云端同步卡片、云端差异对比选项以及设置页一键创建私有同步仓库/测试连接工具。
 
 ### Fixed
-- 修复重启软件后，之前开启的「内嵌中继服务器 (`embeddedRelayEnabled`)」未自动恢复启动的问题。
+- 修复重启软件后，之前开启的「内嵌中继服务器」未自动恢复启动的问题。
 
 ## [v1.1.0] - 2026-12-08
 ### Added
-- **Protobuf 二进制安全路径重映射引擎** (`src/core/pathRewriter.js`)：跨不同 Windows 用户名终端同步时，自动将 `.db`、`.pbtxt`、`brain/` 文本及 `conversation_summaries.db` 中的旧机绝对路径重映射为本机真实路径，彻底解决同步后网页/附件打不开的问题。
-- **一键修复本机文件路径**：主界面新增「🔧 修复本机文件路径」按钮，可一键修复历史已同步对话中的失效路径。
-- **Antigravity Sync 专属图标**：基于 Antigravity 图标定制多分辨率 `icon.ico` / `icon.png`，并内嵌到便携版 `.exe` 中。
+- **Protobuf 二进制安全路径重映射引擎** (`src/core/pathRewriter.js`)：跨不同 Windows 用户名终端同步时，自动将 `.db`、`.pbtxt`、`brain/` 文本及 `conversation_summaries.db` 中的旧机绝对路径重映射为本机真实路径。
+- **一键修复本机文件路径**：主界面新增「🔧 修复本机文件路径」按钮。
+- **Antigravity Sync 专属图标**：基于 Antigravity 图标定制多分辨率 `icon.ico` / `icon.png`。
 
 ### Fixed
-- 修复 Windows 右下角系统托盘图标因 SVG data URL 而不显示的问题，改为原生加载 `.ico` / `.png`。
-- 修复默认自动同步与文件监听回环导致的反复循环同步问题：默认切换为按需手动单次同步，并还原导入文件时间戳。
+- 修复 Windows 右下角系统托盘图标因 SVG data URL 而不显示的问题。
+- 修复默认自动同步与文件监听回环导致的反复循环同步问题。
 - 修复 `.system_generated/logs/media/` 聊天截图/媒体文件被默认跳过的问题。
 
 ## [v1.0.0] - 2026-12-03
