@@ -36,6 +36,7 @@ function getDefaultConfig() {
     githubRepo: '',
     githubBranch: 'main',
     githubAutoSyncOnStart: false,
+    syncDeletes: true,
     githubLastSyncAt: 0,
     githubLastCloudCount: 0,
   };

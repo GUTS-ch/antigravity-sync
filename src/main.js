@@ -194,10 +194,16 @@ async function runGithubSyncNow() {
     sendToRenderer('sync-complete', stats);
     sendToRenderer('github-status-changed', getGithubStatus(updatedCfg));
 
-    if (Notification.isSupported() && (stats.pulled > 0 || stats.pushed > 0)) {
+    if (
+      Notification.isSupported() &&
+      (stats.pulled > 0 || stats.pushed > 0 || stats.deletedRemote > 0 || stats.deletedLocal > 0)
+    ) {
+      const segs = [`拉取 ${stats.pulled}`, `推送 ${stats.pushed}`];
+      if (stats.deletedRemote > 0) segs.push(`删云端 ${stats.deletedRemote}`);
+      if (stats.deletedLocal > 0) segs.push(`删本机 ${stats.deletedLocal}`);
       new Notification({
         title: 'Antigravity GitHub 云端同步完成',
-        body: `拉取 ${stats.pulled} 个，推送 ${stats.pushed} 个，云端共 ${cloudCount} 个对话`,
+        body: `${segs.join(' · ')}，云端共 ${cloudCount} 个对话`,
       }).show();
     }
 
@@ -314,7 +320,16 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('save-and-start', async (_evt, partialCfg) => {
-    const saved = saveConfig(partialCfg);
+    const normalized = { ...partialCfg };
+    if (normalized.listenPort && Number(normalized.listenPort) === Number(normalized.embeddedRelayPort || 19529)) {
+      normalized.listenPort = 19527;
+      sendToRenderer('log', {
+        ts: Date.now(),
+        level: 'warn',
+        message: '检测到本机监听端口与中继默认端口 (19529) 冲突，已自动调整为 19527',
+      });
+    }
+    const saved = saveConfig(normalized);
     if (!saved.accountId || !saved.syncKey) {
       throw new Error('请填写同步账号和同步密钥');
     }
