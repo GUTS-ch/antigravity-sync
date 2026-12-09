@@ -1,6 +1,7 @@
 const state = {
   config: null,
   status: null,
+  githubStatus: null,
   peers: [],
   manifest: [],
   embeddedRelayRunning: false,
@@ -57,9 +58,20 @@ function switchTab(tabName) {
   });
 }
 
+function updateSyncAllButton() {
+  const online = Boolean(state.status && state.status.running);
+  const ghReady = Boolean(state.githubStatus && state.githubStatus.configured);
+  const ghSyncing = Boolean(state.githubStatus && state.githubStatus.syncing);
+  $('btnSyncAll').disabled = (!online || state.peers.length === 0) && !ghReady;
+  if (ghSyncing) {
+    $('btnSyncAll').disabled = true;
+  }
+}
+
 function renderStatus() {
   const s = state.status;
   const cfg = state.config;
+  const gh = state.githubStatus;
   const online = Boolean(s && s.running);
 
   $('statusDot').className = `dot ${online ? 'online' : 'offline'}`;
@@ -70,32 +82,84 @@ function renderStatus() {
 
   $('infoDeviceName').textContent = (s && s.deviceName) || (cfg && cfg.deviceName) || '-';
   $('infoLocalIp').textContent = online ? `${s.localIp}:${s.listenPort}` : '-';
+  $('infoGithubState').textContent = !gh || !gh.enabled ? '未启用' : gh.syncing ? '同步中...' : gh.configured ? '已就绪' : '待配置';
   $('infoRelayState').textContent = !s || !s.relayUrl ? '未启用' : s.relayConnected ? '已连接' : '连接中...';
   $('infoAutoSync').textContent = cfg && cfg.autoSyncOnOnline ? '上线同步1次' : '按需手动';
 
-  $('btnSyncAll').disabled = !online || state.peers.length === 0;
   $('quickLoginCard').classList.toggle('hidden', online);
+  updateSyncAllButton();
 }
 
-function renderPeers() {
-  const grid = $('peersGrid');
-  const empty = $('emptyPeersState');
-  $('peerCountBadge').textContent = String(state.peers.length);
-  $('btnSyncAll').disabled = !state.status?.running || state.peers.length === 0;
+function renderGithubCard() {
+  const gh = state.githubStatus;
+  const badge = $('ghCardBadge');
+  const meta = $('ghCardMeta');
+  const btnSync = $('btnGithubSyncNow');
+  const btnDiff = $('btnGithubDiff');
+  const btnSettings = $('btnGotoGithubSettings');
 
-  // Update diff peer selector
+  if (gh && gh.configured) {
+    badge.textContent = gh.syncing ? '同步中...' : '已就绪 · 端到端加密';
+    badge.className = 'tag tag-cloud ready';
+    $('ghCardDesc').textContent = '跨网络随时异步同步：所有对话在本地 AES-256-GCM 加密后存入你的私有仓库。';
+    meta.classList.remove('hidden');
+    $('ghMetaRepo').textContent = `${gh.repo} (${gh.branch || 'main'})`;
+    $('ghMetaCount').textContent = String(gh.lastCloudCount || 0);
+    $('ghMetaLastSync').textContent = gh.lastSyncAt ? formatTime(gh.lastSyncAt) : '尚未同步';
+
+    btnSync.classList.remove('hidden');
+    btnSync.disabled = Boolean(gh.syncing);
+    btnSync.textContent = gh.syncing ? '⏳ 云端同步中...' : '☁️ 立即双向同步';
+    btnDiff.classList.remove('hidden');
+    btnDiff.disabled = Boolean(gh.syncing);
+    btnSettings.textContent = '⚙️ 设置';
+  } else {
+    badge.textContent = gh && gh.enabled ? '信息不完整' : '未配置';
+    badge.className = 'tag tag-cloud';
+    $('ghCardDesc').textContent =
+      '跨网络（公司 ↔ 家里）无需同时开机、无需装 Git，本地加密后自动上传至你的私有仓库。';
+    meta.classList.add('hidden');
+    btnSync.classList.add('hidden');
+    btnDiff.classList.add('hidden');
+    btnSettings.textContent = '⚙️ 配置 GitHub 云端';
+  }
+
+  refreshDiffSelectOptions();
+  updateSyncAllButton();
+}
+
+function refreshDiffSelectOptions() {
   const select = $('diffPeerSelect');
   const prevVal = select.value;
   select.innerHTML = '<option value="">仅查看本机对话</option>';
+
+  if (state.githubStatus && state.githubStatus.configured) {
+    const opt = document.createElement('option');
+    opt.value = 'github-cloud';
+    opt.textContent = `☁️ GitHub 云端 (${state.githubStatus.repo})`;
+    select.appendChild(opt);
+  }
+
   for (const p of state.peers) {
     const opt = document.createElement('option');
     opt.value = p.deviceId;
     opt.textContent = `对比差异：${p.deviceName} (${p.transport.toUpperCase()})`;
     select.appendChild(opt);
   }
-  if (state.peers.some((p) => p.deviceId === prevVal)) {
+
+  if (prevVal === 'github-cloud' && state.githubStatus?.configured) {
+    select.value = prevVal;
+  } else if (state.peers.some((p) => p.deviceId === prevVal)) {
     select.value = prevVal;
   }
+}
+
+function renderPeers() {
+  const grid = $('peersGrid');
+  const empty = $('emptyPeersState');
+  $('peerCountBadge').textContent = String(state.peers.length);
+  refreshDiffSelectOptions();
+  updateSyncAllButton();
 
   // Clear old peer cards (keep empty state node)
   grid.querySelectorAll('.peer-card').forEach((el) => el.remove());
@@ -162,7 +226,8 @@ function renderConversations() {
 
   if (state.diffPlan && state.selectedDiffPeerId) {
     const { summary, mergedView } = state.diffPlan;
-    $('convSubTitle').textContent = `差异对比结果：共 ${summary.total} 个对话（待推送 ${summary.pushCount} · 待拉取 ${summary.pullCount} · 已一致 ${summary.inSyncCount}）`;
+    const label = state.selectedDiffPeerId === 'github-cloud' ? 'GitHub 云端差异对比' : '对端差异对比';
+    $('convSubTitle').textContent = `${label}：共 ${summary.total} 个对话（待推送 ${summary.pushCount} · 待拉取 ${summary.pullCount} · 已一致 ${summary.inSyncCount}）`;
 
     if (mergedView.length === 0) {
       tbody.innerHTML = '<tr><td colspan="5" class="muted center">双方暂无对话记录</td></tr>';
@@ -234,7 +299,7 @@ async function loadDiffForPeer(peerId) {
     renderConversations();
     return;
   }
-  $('convTableBody').innerHTML = '<tr><td colspan="5" class="muted center">正在与对端比对差异...</td></tr>';
+  $('convTableBody').innerHTML = '<tr><td colspan="5" class="muted center">正在比对差异...</td></tr>';
   try {
     state.diffPlan = await window.agySync.previewDiff(peerId);
     renderConversations();
@@ -250,6 +315,13 @@ function populateSettings(cfg) {
   $('cfgAccountId').value = cfg.accountId || '';
   $('cfgSyncKey').value = cfg.syncKey || '';
   $('cfgDeviceName').value = cfg.deviceName || '';
+
+  $('cfgGithubEnabled').checked = Boolean(cfg.githubEnabled);
+  $('cfgGithubToken').value = cfg.githubToken || '';
+  $('cfgGithubRepo').value = cfg.githubRepo || '';
+  $('cfgGithubBranch').value = cfg.githubBranch || 'main';
+  $('cfgGithubAutoSync').checked = Boolean(cfg.githubAutoSyncOnStart);
+
   $('cfgRelayUrl').value = cfg.relayUrl || '';
   $('cfgListenPort').value = cfg.listenPort || 19527;
   $('cfgEnableLan').checked = cfg.enableLanDiscovery !== false;
@@ -262,6 +334,14 @@ function populateSettings(cfg) {
   $('quickAccountId').value = cfg.accountId || '';
   $('quickSyncKey').value = cfg.syncKey || '';
   $('quickDeviceName').value = cfg.deviceName || '';
+}
+
+function showGithubTestResult(type, text) {
+  const el = $('ghTestResult');
+  el.classList.remove('hidden', 'warn', 'error');
+  if (type === 'warn') el.classList.add('warn');
+  if (type === 'error') el.classList.add('error');
+  el.textContent = text;
 }
 
 function updateRelayButton() {
@@ -277,6 +357,7 @@ async function init() {
   const initData = await window.agySync.getInitState();
   state.config = initData.config;
   state.status = initData.status;
+  state.githubStatus = initData.githubStatus;
   state.peers = initData.peers || [];
   state.manifest = initData.manifest || [];
   state.embeddedRelayRunning = Boolean(initData.embeddedRelayRunning);
@@ -284,6 +365,7 @@ async function init() {
   populateSettings(state.config);
   updateRelayButton();
   renderStatus();
+  renderGithubCard();
   renderPeers();
   renderConversations();
 
@@ -300,14 +382,97 @@ async function init() {
       const res = await window.agySync.saveAndStart({ accountId, syncKey, deviceName });
       state.config = res.config;
       state.status = res.status;
+      state.githubStatus = res.githubStatus;
       state.peers = res.peers;
       state.manifest = res.manifest;
       populateSettings(state.config);
       renderStatus();
+      renderGithubCard();
       renderPeers();
       renderConversations();
     } catch (err) {
       alert(`上线失败: ${err.message}`);
+    }
+  });
+
+  // GitHub Cloud Card actions
+  $('btnGotoGithubSettings').addEventListener('click', () => {
+    switchTab('settings');
+    $('cfgGithubToken').focus();
+  });
+
+  $('btnGithubSyncNow').addEventListener('click', async () => {
+    try {
+      await window.agySync.githubSyncNow();
+    } catch (err) {
+      appendLog({ ts: Date.now(), level: 'error', message: `GitHub 云端同步失败: ${err.message}` });
+      alert(`GitHub 云端同步失败: ${err.message}`);
+    }
+  });
+
+  $('btnGithubDiff').addEventListener('click', async () => {
+    $('diffPeerSelect').value = 'github-cloud';
+    switchTab('conversations');
+    await loadDiffForPeer('github-cloud');
+  });
+
+  // GitHub Settings helpers
+  $('btnTestGithub').addEventListener('click', async () => {
+    const btn = $('btnTestGithub');
+    btn.disabled = true;
+    btn.textContent = '⏳ 测试中...';
+    try {
+      const res = await window.agySync.githubTestConnection({
+        githubToken: $('cfgGithubToken').value.trim(),
+        githubRepo: $('cfgGithubRepo').value.trim(),
+      });
+      if (!res.repoFullName) {
+        showGithubTestResult('ok', `✓ Token 有效！已认证为 GitHub 用户 @${res.login}。请填写仓库名或点击右侧「一键创建私有同步仓库」。`);
+      } else if (!res.repoExists) {
+        showGithubTestResult('warn', `✓ 已认证为 @${res.login}，但仓库 ${res.repoFullName} 尚未存在。可点击「一键创建私有同步仓库」自动创建。`);
+      } else if (!res.isPrivate) {
+        showGithubTestResult('warn', `⚠️ 已连通 ${res.repoFullName}（分支 ${res.defaultBranch}），但该仓库当前为公开仓库！虽然聊天内容均已 AES-256-GCM 加密，仍强烈建议改为 Private 私有仓库。`);
+      } else {
+        showGithubTestResult('ok', `✓ 连接成功！已认证为 @${res.login}，私有仓库 ${res.repoFullName}（默认分支 ${res.defaultBranch}）可正常读写。`);
+        if (!$('cfgGithubBranch').value.trim()) {
+          $('cfgGithubBranch').value = res.defaultBranch;
+        }
+      }
+    } catch (err) {
+      showGithubTestResult('error', `✗ 连接失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '🔍 测试连接';
+    }
+  });
+
+  $('btnCreateGithubVault').addEventListener('click', async () => {
+    const token = $('cfgGithubToken').value.trim();
+    if (!token) {
+      showGithubTestResult('error', '请先在上方填写 GitHub Personal Access Token（需勾选 repo 权限）');
+      return;
+    }
+    const btn = $('btnCreateGithubVault');
+    btn.disabled = true;
+    btn.textContent = '⏳ 创建中...';
+    try {
+      const currentSlug = $('cfgGithubRepo').value.trim();
+      const suggestedName = currentSlug.includes('/') ? currentSlug.split('/')[1] : currentSlug || 'antigravity-chat-vault';
+      const res = await window.agySync.githubCreateVault({ token, repoName: suggestedName });
+      $('cfgGithubRepo').value = res.fullName;
+      $('cfgGithubBranch').value = res.defaultBranch || 'main';
+      $('cfgGithubEnabled').checked = true;
+      showGithubTestResult(
+        'ok',
+        res.alreadyExisted
+          ? `✓ 仓库 ${res.fullName} 已存在（${res.isPrivate ? '私有' : '公开'}），已自动填入！别忘了点击底部「💾 保存并上线」。`
+          : `✓ 已成功创建私有同步仓库 ${res.fullName}（分支 ${res.defaultBranch}）！别忘了点击底部「💾 保存并上线」。`
+      );
+    } catch (err) {
+      showGithubTestResult('error', `✗ 创建仓库失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '✨ 一键创建私有同步仓库';
     }
   });
 
@@ -317,6 +482,11 @@ async function init() {
       accountId: $('cfgAccountId').value.trim(),
       syncKey: $('cfgSyncKey').value,
       deviceName: $('cfgDeviceName').value.trim(),
+      githubEnabled: $('cfgGithubEnabled').checked,
+      githubToken: $('cfgGithubToken').value.trim(),
+      githubRepo: $('cfgGithubRepo').value.trim(),
+      githubBranch: $('cfgGithubBranch').value.trim() || 'main',
+      githubAutoSyncOnStart: $('cfgGithubAutoSync').checked,
       relayUrl: $('cfgRelayUrl').value.trim(),
       listenPort: Number($('cfgListenPort').value) || 19527,
       enableLanDiscovery: $('cfgEnableLan').checked,
@@ -330,9 +500,11 @@ async function init() {
       const res = await window.agySync.saveAndStart(payload);
       state.config = res.config;
       state.status = res.status;
+      state.githubStatus = res.githubStatus;
       state.peers = res.peers;
       state.manifest = res.manifest;
       renderStatus();
+      renderGithubCard();
       renderPeers();
       renderConversations();
       switchTab('devices');
@@ -354,6 +526,7 @@ async function init() {
       await window.agySync.syncAll();
     } catch (err) {
       appendLog({ ts: Date.now(), level: 'error', message: `一键同步失败: ${err.message}` });
+      alert(`一键同步失败: ${err.message}`);
     }
   });
 
@@ -426,6 +599,12 @@ async function init() {
   window.agySync.onStatusChanged((status) => {
     state.status = status;
     renderStatus();
+  });
+
+  window.agySync.onGithubStatusChanged((ghStatus) => {
+    state.githubStatus = ghStatus;
+    renderStatus();
+    renderGithubCard();
   });
 
   window.agySync.onLocalChanged((manifest) => {

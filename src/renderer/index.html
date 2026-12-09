@@ -26,7 +26,7 @@
           </svg>
         </div>
         <div>
-          <div class="brand-title">Antigravity Sync</div>
+          <div class="brand-title">Antigravity Sync <span class="ver-pill">v1.2</span></div>
           <div class="brand-sub" id="subtitleText">未登录同步账号</div>
         </div>
       </div>
@@ -60,7 +60,7 @@
         <nav class="nav-list">
           <button class="nav-item active" data-tab="devices">
             <span class="nav-icon">📡</span>
-            <span>在线终端</span>
+            <span>在线终端与云端</span>
             <span class="nav-badge" id="peerCountBadge">0</span>
           </button>
           <button class="nav-item" data-tab="conversations">
@@ -82,19 +82,20 @@
           <div class="local-card-title">本机节点信息</div>
           <div class="local-kv"><span>设备名</span><strong id="infoDeviceName">-</strong></div>
           <div class="local-kv"><span>局域网</span><strong id="infoLocalIp">-</strong></div>
+          <div class="local-kv"><span>GitHub 云端</span><strong id="infoGithubState">未启用</strong></div>
           <div class="local-kv"><span>中继状态</span><strong id="infoRelayState">未启用</strong></div>
-          <div class="local-kv"><span>自动同步</span><strong id="infoAutoSync">已开启</strong></div>
+          <div class="local-kv"><span>自动同步</span><strong id="infoAutoSync">按需手动</strong></div>
         </div>
       </aside>
 
       <!-- Content Area -->
       <main class="content">
-        <!-- TAB 1: Online Devices -->
+        <!-- TAB 1: Online Devices & GitHub Cloud -->
         <section class="tab-panel active" id="tab-devices">
           <!-- Login prompt if not configured -->
           <div class="card hero-login hidden" id="quickLoginCard">
             <h3>登录同一同步账号，即可发现并同步其他终端</h3>
-            <p class="muted">类似 WorkBuddy：在你的多台电脑上输入相同的「同步账号」与「同步密钥」，在线后将自动发现彼此并支持一键/自动双向同步（全程 AES-256-GCM 端到端加密）。</p>
+            <p class="muted">在你的多台电脑上输入相同的「同步账号」与「同步密钥」，支持局域网自动发现直连，或通过「GitHub 私有仓库」实现跨网络异步加密同步（全程 AES-256-GCM 端到端加密）。</p>
             <div class="form-grid">
               <label>
                 <span>同步账号（如邮箱或昵称）</span>
@@ -114,10 +115,38 @@
             </div>
           </div>
 
+          <!-- GitHub Private Repo Cloud Card -->
+          <div class="card cloud-card" id="githubCloudCard">
+            <div class="cloud-card-left">
+              <div class="cloud-title-row">
+                <span class="cloud-icon">☁️</span>
+                <div>
+                  <div class="cloud-title">
+                    GitHub 私有仓库云端同步
+                    <span class="tag tag-cloud" id="ghCardBadge">未配置</span>
+                  </div>
+                  <div class="muted small" id="ghCardDesc">
+                    跨网络（公司 ↔ 家里）无需同时开机、无需装 Git，本地加密后自动上传至你的私有仓库。
+                  </div>
+                </div>
+              </div>
+              <div class="cloud-meta hidden" id="ghCardMeta">
+                <span>仓库：<strong id="ghMetaRepo">-</strong></span>
+                <span>云端对话：<strong id="ghMetaCount">0</strong> 个</span>
+                <span>上次同步：<strong id="ghMetaLastSync">尚未同步</strong></span>
+              </div>
+            </div>
+            <div class="cloud-card-actions" id="ghCardActions">
+              <button class="btn btn-primary hidden" id="btnGithubSyncNow">☁️ 立即双向同步</button>
+              <button class="btn btn-ghost hidden" id="btnGithubDiff">🔍 云端差异对比</button>
+              <button class="btn btn-ghost" id="btnGotoGithubSettings">⚙️ 配置 GitHub 云端</button>
+            </div>
+          </div>
+
           <div class="section-header">
             <div>
               <h2>同账号在线终端</h2>
-              <p class="muted">当同一账号的其他电脑上线时会自动出现在下方；点击「一键全部同步」或「立即同步」单次完成后即停止，不会反复循环同步。</p>
+              <p class="muted">当同一账号的其他电脑在局域网或同一中继上线时会自动出现在下方；也可直接通过上方 GitHub 私有仓库跨网同步。</p>
             </div>
             <div class="header-controls">
               <button class="btn btn-ghost" id="btnRepairPaths">🔧 修复本机文件路径</button>
@@ -130,8 +159,9 @@
               <div class="empty-icon">🛰️</div>
               <div class="empty-title">正在等待同账号的其他终端上线...</div>
               <div class="empty-desc">
-                1. 同局域网（同一 Wi-Fi / 路由器）下：在另一台电脑打开本软件并登录相同账号，3 秒内自动发现。<br/>
-                2. 跨网络（公司 ↔ 家里）：在「账号与设置」中填写同一中继服务器地址即可跨网实时在线同步。
+                1. <strong>跨网络最推荐（公司 ↔ 家里）</strong>：点击上方「配置 GitHub 云端」，填入 Token 一键建私有仓库即可随时异步同步。<br/>
+                2. <strong>同局域网直连</strong>：两台电脑连同一 Wi-Fi 并登录相同账号，3 秒内自动发现。<br/>
+                3. <strong>自建中继模式</strong>：在「账号与设置」中填写同一公网中继地址。
               </div>
             </div>
           </div>
@@ -142,7 +172,7 @@
           <div class="section-header">
             <div>
               <h2>聊天对话列表</h2>
-              <p class="muted" id="convSubTitle">显示本机 Antigravity 的所有历史对话；选择在线终端可预览双向差异。</p>
+              <p class="muted" id="convSubTitle">显示本机 Antigravity 的所有历史对话；选择在线终端或 GitHub 云端可预览双向差异。</p>
             </div>
             <div class="header-controls">
               <select id="diffPeerSelect" class="select-input">
@@ -175,7 +205,7 @@
           <div class="section-header">
             <div>
               <h2>实时同步日志</h2>
-              <p class="muted">记录设备发现、加密握手、差异比对、安全备份与 SQLite 合并详情。</p>
+              <p class="muted">记录设备发现、GitHub 云端加密传输、差异比对、安全备份与 SQLite 合并详情。</p>
             </div>
             <button class="btn btn-ghost" id="btnClearLogs">🗑️ 清空日志</button>
           </div>
@@ -187,7 +217,7 @@
           <div class="section-header">
             <div>
               <h2>账号与同步设置</h2>
-              <p class="muted">修改后点击「保存并重新上线」立即生效。</p>
+              <p class="muted">修改后点击底部「💾 保存并上线」立即生效。</p>
             </div>
           </div>
 
@@ -210,15 +240,53 @@
               </div>
             </div>
 
-            <div class="card">
-              <h3>2. 网络与跨网中继</h3>
+            <div class="card card-highlight">
+              <h3>2. GitHub 私有仓库云端同步（跨网 / 不同时开机推荐）</h3>
+              <p class="muted small">
+                纯 HTTPS API 直连（免装 Git，自动兼容本机系统代理 / FlClash）。所有对话先在本地用上方「同步密钥」进行 AES-256-GCM 加密，再存入你的 GitHub 私有仓库。
+              </p>
+              <div class="checkbox-row">
+                <label class="switch-label">
+                  <input type="checkbox" id="cfgGithubEnabled" />
+                  <span>启用 GitHub 私有仓库云端同步</span>
+                </label>
+              </div>
               <div class="form-grid">
                 <label>
-                  <span>跨公网中继地址（可选，如 ws://你的服务器IP:19529）</span>
-                  <input type="text" id="cfgRelayUrl" placeholder="留空则仅使用局域网自动发现" />
+                  <span>GitHub Personal Access Token（需具备 repo 权限）</span>
+                  <input type="password" id="cfgGithubToken" placeholder="ghp_xxx 或 github_pat_xxx" />
                 </label>
                 <label>
-                  <span>本机监听端口</span>
+                  <span>私有同步仓库 (用户名/仓库名)</span>
+                  <input type="text" id="cfgGithubRepo" placeholder="例如：GUTS-ch/antigravity-chat-vault" />
+                </label>
+                <label>
+                  <span>分支名</span>
+                  <input type="text" id="cfgGithubBranch" value="main" placeholder="main" />
+                </label>
+              </div>
+              <div class="form-actions">
+                <button class="btn btn-ghost" id="btnTestGithub">🔍 测试连接</button>
+                <button class="btn btn-ghost" id="btnCreateGithubVault">✨ 一键创建私有同步仓库</button>
+              </div>
+              <div class="gh-test-result hidden" id="ghTestResult"></div>
+              <div class="checkbox-row">
+                <label class="switch-label">
+                  <input type="checkbox" id="cfgGithubAutoSync" />
+                  <span>每次启动软件时自动与 GitHub 云端同步一次</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="card">
+              <h3>3. 局域网发现与自建中继（可选）</h3>
+              <div class="form-grid">
+                <label>
+                  <span>自建公网中继地址（可选，如 ws://你的服务器IP:19529）</span>
+                  <input type="text" id="cfgRelayUrl" placeholder="留空则不使用自建中继" />
+                </label>
+                <label>
+                  <span>本机监听端口（默认 19527，请勿与中继端口 19529 相同）</span>
                   <input type="number" id="cfgListenPort" value="19527" />
                 </label>
               </div>
@@ -230,15 +298,15 @@
               </div>
               <div class="relay-helper">
                 <div>
-                  <strong>内嵌中继服务器（用于局域网/公网测试）</strong>
-                  <div class="muted small">可在当前电脑一键启动中继服务（端口 19529），其他设备填写 ws://本机IP:19529 即可测试中继模式。</div>
+                  <strong>内嵌中继服务器（用于局域网/异地组网）</strong>
+                  <div class="muted small">可在当前电脑一键启动中继服务（端口 19529），其他设备填写 ws://本机IP:19529 连接。</div>
                 </div>
                 <button class="btn btn-ghost" id="btnToggleRelay">启动本机中继</button>
               </div>
             </div>
 
             <div class="card">
-              <h3>3. Antigravity 数据目录与同步策略</h3>
+              <h3>4. Antigravity 数据目录与同步策略</h3>
               <div class="dir-row">
                 <input type="text" id="cfgDataDir" />
                 <button class="btn btn-ghost" id="btnChooseDir">浏览目录</button>
@@ -249,14 +317,14 @@
                   <select id="cfgConflictPolicy">
                     <option value="newest">自动保留最新版本（推荐）</option>
                     <option value="local">优先以本机为准</option>
-                    <option value="remote">优先以对端为准</option>
+                    <option value="remote">优先以对端/云端为准</option>
                   </select>
                 </label>
               </div>
               <div class="checkbox-col">
                 <label class="switch-label">
                   <input type="checkbox" id="cfgAutoSync" />
-                  <span>检测到同账号终端首次上线时自动同步一次（完成后即自动挂起，不循环同步）</span>
+                  <span>检测到同账号局域网/中继终端首次上线时自动同步一次</span>
                 </label>
                 <label class="switch-label">
                   <input type="checkbox" id="cfgIncludeBrain" checked />
