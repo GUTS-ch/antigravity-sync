@@ -3,6 +3,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { loadConfig, saveConfig } = require('./configStore');
 const { SyncNode } = require('./core/syncNode');
+const { GitHubCloudSync } = require('./core/githubSync');
 const { repairLocalDataDirPaths } = require('./core/pathRewriter');
 const { createRelayServer } = require('../relay-server/server');
 
@@ -11,6 +12,8 @@ let tray = null;
 let isQuitting = false;
 let syncNode = null;
 let embeddedRelay = null;
+let githubCloud = null;
+let githubSyncing = false;
 
 function createAppIcon() {
   const iconPng = path.join(__dirname, '..', 'build', 'icon.png');
@@ -46,12 +49,38 @@ function sendToRenderer(channel, payload) {
   }
 }
 
+function isGithubConfigured(cfg) {
+  return Boolean(
+    cfg &&
+      cfg.githubEnabled &&
+      cfg.githubToken &&
+      cfg.githubToken.trim() &&
+      cfg.githubRepo &&
+      cfg.githubRepo.trim() &&
+      cfg.accountId &&
+      cfg.syncKey
+  );
+}
+
+function getGithubStatus(cfg = loadConfig()) {
+  return {
+    enabled: Boolean(cfg.githubEnabled),
+    configured: isGithubConfigured(cfg),
+    repo: cfg.githubRepo || '',
+    branch: cfg.githubBranch || 'main',
+    syncing: githubSyncing,
+    lastSyncAt: cfg.githubLastSyncAt || 0,
+    lastCloudCount: cfg.githubLastCloudCount || 0,
+    autoSyncOnStart: Boolean(cfg.githubAutoSyncOnStart),
+  };
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 1060,
-    height: 740,
-    minWidth: 880,
-    minHeight: 620,
+    width: 1080,
+    height: 760,
+    minWidth: 900,
+    minHeight: 640,
     title: 'Antigravity Sync — 多终端一键同步',
     icon: createAppIcon(),
     backgroundColor: '#0b1020',
@@ -76,13 +105,15 @@ function createWindow() {
 
 function createTray() {
   tray = new Tray(createTrayIcon());
-  tray.setToolTip('Antigravity Sync — 同账号在线同步');
+  tray.setToolTip('Antigravity Sync — 多终端一键同步');
 
   const updateTrayMenu = () => {
+    const cfg = loadConfig();
     const peers = syncNode ? syncNode.getOnlinePeers() : [];
+    const ghReady = isGithubConfigured(cfg);
     const menu = Menu.buildFromTemplate([
       {
-        label: `打开主界面 (${peers.length} 台同账号终端在线)`,
+        label: `打开主界面 (${peers.length} 台在线${ghReady ? ' · GitHub 云端已就绪' : ''})`,
         click: () => {
           if (mainWindow) {
             mainWindow.show();
@@ -92,10 +123,19 @@ function createTray() {
       },
       {
         label: '一键全部同步',
-        enabled: Boolean(syncNode && syncNode.running && peers.length > 0),
+        enabled: Boolean((syncNode && syncNode.running && peers.length > 0) || ghReady),
         click: async () => {
           try {
-            await syncNode.syncAllPeers();
+            await runSyncAll();
+          } catch {}
+        },
+      },
+      {
+        label: '立即与 GitHub 云端同步',
+        enabled: ghReady && !githubSyncing,
+        click: async () => {
+          try {
+            await runGithubSyncNow();
           } catch {}
         },
       },
@@ -124,8 +164,75 @@ function createTray() {
 
 let refreshTrayMenu = () => {};
 
+async function runGithubSyncNow() {
+  const cfg = loadConfig();
+  if (!isGithubConfigured(cfg)) {
+    throw new Error('请先在「账号与设置」中填写同步账号、同步密钥以及 GitHub 仓库与 Token');
+  }
+  if (githubSyncing) {
+    throw new Error('GitHub 云端正在同步中，请稍候');
+  }
+
+  githubSyncing = true;
+  sendToRenderer('github-status-changed', getGithubStatus(cfg));
+  refreshTrayMenu();
+
+  try {
+    const { stats, cloudCount } = await githubCloud.syncWithCloud(cfg, {
+      onProgress: (prog) => sendToRenderer('sync-progress', prog),
+      onLog: (level, message) => sendToRenderer('log', { ts: Date.now(), level, message }),
+    });
+
+    const updatedCfg = saveConfig({
+      githubLastSyncAt: Date.now(),
+      githubLastCloudCount: cloudCount,
+    });
+
+    if (syncNode) {
+      sendToRenderer('local-changed', syncNode.getLocalManifest());
+    }
+    sendToRenderer('sync-complete', stats);
+    sendToRenderer('github-status-changed', getGithubStatus(updatedCfg));
+
+    if (Notification.isSupported() && (stats.pulled > 0 || stats.pushed > 0)) {
+      new Notification({
+        title: 'Antigravity GitHub 云端同步完成',
+        body: `拉取 ${stats.pulled} 个，推送 ${stats.pushed} 个，云端共 ${cloudCount} 个对话`,
+      }).show();
+    }
+
+    return stats;
+  } finally {
+    githubSyncing = false;
+    sendToRenderer('github-status-changed', getGithubStatus());
+    refreshTrayMenu();
+  }
+}
+
+async function runSyncAll() {
+  const cfg = loadConfig();
+  const peers = syncNode ? syncNode.getOnlinePeers() : [];
+  const ghReady = isGithubConfigured(cfg);
+
+  if (peers.length === 0 && !ghReady) {
+    throw new Error('当前既未检测到同账号在线终端，也未启用 GitHub 私有仓库同步');
+  }
+
+  const results = [];
+  if (ghReady) {
+    const ghStats = await runGithubSyncNow();
+    results.push(ghStats);
+  }
+  if (peers.length > 0 && syncNode && syncNode.running) {
+    const peerStats = await syncNode.syncAllPeers();
+    results.push(...peerStats);
+  }
+  return results;
+}
+
 function initSyncNode() {
   const cfg = loadConfig();
+  githubCloud = new GitHubCloudSync();
   syncNode = new SyncNode(cfg);
 
   syncNode.on('peers-updated', (peers) => {
@@ -160,11 +267,33 @@ function initSyncNode() {
     sendToRenderer('log', entry);
   });
 
+  // Auto-restore embedded relay if previously enabled
+  if (cfg.embeddedRelayEnabled) {
+    const relayPort = Number(cfg.embeddedRelayPort || 19529);
+    embeddedRelay = createRelayServer({
+      port: relayPort,
+      onLog: (msg) => sendToRenderer('log', { ts: Date.now(), level: 'info', message: `[本机中继] ${msg}` }),
+    });
+    embeddedRelay.start().catch((err) => {
+      embeddedRelay = null;
+      sendToRenderer('log', { ts: Date.now(), level: 'warn', message: `自动恢复本机中继失败: ${err.message}` });
+    });
+  }
+
   // Auto-start if user already saved accountId & syncKey
   if (cfg.accountId && cfg.syncKey) {
     syncNode.start(cfg).catch((err) => {
       sendToRenderer('log', { ts: Date.now(), level: 'error', message: `自动上线失败: ${err.message}` });
     });
+  }
+
+  // Optional single-shot GitHub Cloud sync on app startup
+  if (isGithubConfigured(cfg) && cfg.githubAutoSyncOnStart) {
+    setTimeout(() => {
+      runGithubSyncNow().catch((err) => {
+        sendToRenderer('log', { ts: Date.now(), level: 'warn', message: `启动自动云端同步失败: ${err.message}` });
+      });
+    }, 2500);
   }
 }
 
@@ -179,6 +308,7 @@ function registerIpcHandlers() {
       status,
       peers,
       manifest,
+      githubStatus: getGithubStatus(config),
       embeddedRelayRunning: Boolean(embeddedRelay),
     };
   });
@@ -189,11 +319,15 @@ function registerIpcHandlers() {
       throw new Error('请填写同步账号和同步密钥');
     }
     await syncNode.start(saved);
+    const ghStatus = getGithubStatus(saved);
+    sendToRenderer('github-status-changed', ghStatus);
+    refreshTrayMenu();
     return {
       config: saved,
       status: syncNode.getStatus(),
       peers: syncNode.getOnlinePeers(),
       manifest: syncNode.getLocalManifest(),
+      githubStatus: ghStatus,
     };
   });
 
@@ -209,15 +343,39 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('preview-diff', async (_evt, peerId) => {
+    if (peerId === 'github-cloud') {
+      return await githubCloud.previewCloudDiff(loadConfig());
+    }
     return await syncNode.previewDiffWithPeer(peerId);
   });
 
   ipcMain.handle('sync-peer', async (_evt, peerId) => {
+    if (peerId === 'github-cloud') {
+      return await runGithubSyncNow();
+    }
     return await syncNode.syncWithPeer(peerId);
   });
 
   ipcMain.handle('sync-all', async () => {
-    return await syncNode.syncAllPeers();
+    return await runSyncAll();
+  });
+
+  ipcMain.handle('github-test-connection', async (_evt, partialCfg) => {
+    const merged = { ...loadConfig(), ...(partialCfg || {}) };
+    return await githubCloud.testConnection(merged);
+  });
+
+  ipcMain.handle('github-create-vault', async (_evt, { token, repoName }) => {
+    const useToken = (token && token.trim()) || loadConfig().githubToken;
+    return await githubCloud.createPrivateVaultRepo(useToken, repoName || 'antigravity-chat-vault');
+  });
+
+  ipcMain.handle('github-preview-diff', async () => {
+    return await githubCloud.previewCloudDiff(loadConfig());
+  });
+
+  ipcMain.handle('github-sync-now', async () => {
+    return await runGithubSyncNow();
   });
 
   ipcMain.handle('repair-local-paths', async () => {

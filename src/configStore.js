@@ -31,6 +31,13 @@ function getDefaultConfig() {
     minimizeToTray: true,
     embeddedRelayEnabled: false,
     embeddedRelayPort: 19529,
+    githubEnabled: false,
+    githubToken: '',
+    githubRepo: '',
+    githubBranch: 'main',
+    githubAutoSyncOnStart: false,
+    githubLastSyncAt: 0,
+    githubLastCloudCount: 0,
   };
 }
 

@@ -11,11 +11,16 @@ contextBridge.exposeInMainWorld('agySync', {
   repairLocalPaths: () => ipcRenderer.invoke('repair-local-paths'),
   chooseDataDir: () => ipcRenderer.invoke('choose-data-dir'),
   toggleEmbeddedRelay: (opts) => ipcRenderer.invoke('toggle-embedded-relay', opts),
+  githubTestConnection: (cfg) => ipcRenderer.invoke('github-test-connection', cfg),
+  githubCreateVault: (opts) => ipcRenderer.invoke('github-create-vault', opts),
+  githubPreviewDiff: () => ipcRenderer.invoke('github-preview-diff'),
+  githubSyncNow: () => ipcRenderer.invoke('github-sync-now'),
 
   onPeersUpdated: (cb) => ipcRenderer.on('peers-updated', (_e, data) => cb(data)),
   onStatusChanged: (cb) => ipcRenderer.on('status-changed', (_e, data) => cb(data)),
   onLocalChanged: (cb) => ipcRenderer.on('local-changed', (_e, data) => cb(data)),
   onSyncProgress: (cb) => ipcRenderer.on('sync-progress', (_e, data) => cb(data)),
   onSyncComplete: (cb) => ipcRenderer.on('sync-complete', (_e, data) => cb(data)),
+  onGithubStatusChanged: (cb) => ipcRenderer.on('github-status-changed', (_e, data) => cb(data)),
   onLog: (cb) => ipcRenderer.on('log', (_e, data) => cb(data)),
 });
