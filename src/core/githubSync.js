@@ -8,7 +8,8 @@ const {
 const { computeSyncPlan } = require('./diffEngine');
 
 const DEFAULT_API_BASE = 'https://api.github.com';
-const MAX_SINGLE_BUNDLE_BYTES = 70 * 1024 * 1024; // Keep well below GitHub's 100MB hard limit
+const DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB ciphertext (~5.3 MB base64 JSON), safely below GitHub's edge HTTP body limit
+const MAX_SINGLE_CONVERSATION_BYTES = 300 * 1024 * 1024; // Up to 300 MB via automatic chunking
 
 function getDefaultFetch() {
   // Inside Electron main process, net.fetch automatically respects Windows system proxy (e.g. FlClash)
@@ -51,6 +52,7 @@ class GitHubCloudSync {
   constructor(options = {}) {
     this.apiBase = (options.apiBase || DEFAULT_API_BASE).replace(/\/+$/, '');
     this.fetchFn = options.fetchImpl || getDefaultFetch();
+    this.chunkBytes = Number(options.chunkBytes) || DEFAULT_CHUNK_BYTES;
   }
 
   _buildHeaders(token, extra = {}) {
@@ -61,9 +63,24 @@ class GitHubCloudSync {
       Authorization: `Bearer ${String(token).trim()}`,
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'Antigravity-Sync/1.2.0',
+      'User-Agent': 'Antigravity-Sync/1.2.1',
       ...extra,
     };
+  }
+
+  async _withRetry(fn, retries = 2) {
+    let lastErr;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        return await fn();
+      } catch (err) {
+        lastErr = err;
+        const retryable = !err.status || err.status >= 500 || err.status === 429 || err.status === 408;
+        if (!retryable || attempt === retries) throw err;
+        await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+      }
+    }
+    throw lastErr;
   }
 
   async _apiJson(token, method, apiPath, bodyObj = null) {
@@ -397,10 +414,39 @@ class GitHubCloudSync {
         message: `正在从 GitHub 拉取: ${item.title}`,
       });
       try {
-        const bundlePath = item.bundlePath || `${bundlesDir}/${item.conversationId}.agyenc`;
-        const encBuf = await this._getFileRawBuffer(token, owner, repo, branch, bundlePath);
-        if (!encBuf) {
-          throw new Error('云端找不到该对话的加密数据包');
+        let encBuf;
+        if (Array.isArray(item.bundleChunks) && item.bundleChunks.length > 0) {
+          const partBuffers = [];
+          for (let i = 0; i < item.bundleChunks.length; i++) {
+            const partPath = item.bundleChunks[i];
+            onProgress({
+              peerId: stats.peerId,
+              peerName: stats.peerName,
+              phase: 'pull',
+              percent: Math.round(10 + ((completed + i / item.bundleChunks.length) / totalTasks) * 80),
+              message: `正在拉取分片 (${i + 1}/${item.bundleChunks.length}): ${item.title}`,
+            });
+            const partBuf = await this._withRetry(() =>
+              this._getFileRawBuffer(token, owner, repo, branch, partPath)
+            );
+            if (!partBuf) {
+              throw new Error(`云端缺少分片 ${i + 1}/${item.bundleChunks.length}`);
+            }
+            partBuffers.push(partBuf);
+          }
+          encBuf = Buffer.concat(partBuffers);
+        } else {
+          const bundlePath = item.bundlePath || `${bundlesDir}/${item.conversationId}.agyenc`;
+          encBuf = await this._withRetry(() =>
+            this._getFileRawBuffer(token, owner, repo, branch, bundlePath)
+          );
+          if (!encBuf) {
+            throw new Error('云端找不到该对话的加密数据包');
+          }
+        }
+
+        if (item.bundleSha256 && sha256Buffer(encBuf) !== item.bundleSha256) {
+          throw new Error('云端加密数据包校验失败 (SHA-256 不匹配)');
         }
         const gzipBuf = decryptBuffer(encBuf, keys.aesKey);
         importConversationBundle(config.dataDir, gzipBuf, { createBackup: true });
@@ -434,31 +480,74 @@ class GitHubCloudSync {
             skipLogs: config.skipLogs !== false,
           });
           const encBuf = encryptBuffer(gzipBuf, keys.aesKey);
-          if (encBuf.length > MAX_SINGLE_BUNDLE_BYTES) {
+          if (encBuf.length > MAX_SINGLE_CONVERSATION_BYTES) {
             throw new Error(
-              `加密包体积过大 (${(encBuf.length / 1024 / 1024).toFixed(1)} MB)，超过单文件安全限制 (70 MB)`
+              `加密包体积过大 (${(encBuf.length / 1024 / 1024).toFixed(1)} MB)，超过单对话上限 (300 MB)`
             );
           }
 
-          const fileName = `${item.conversationId}.agyenc`;
-          const bundlePath = `${bundlesDir}/${fileName}`;
-          const existingSha = bundleShaMap.get(fileName) || null;
+          let bundlePath = null;
+          let bundleChunks = null;
 
-          const newSha = await this._putFileBuffer(
-            token,
-            owner,
-            repo,
-            branch,
-            bundlePath,
-            encBuf,
-            `sync: update encrypted bundle ${item.conversationId.slice(0, 8)} from ${config.deviceName || 'device'}`,
-            existingSha
-          );
-          if (newSha) bundleShaMap.set(fileName, newSha);
+          if (encBuf.length <= this.chunkBytes) {
+            const fileName = `${item.conversationId}.agyenc`;
+            bundlePath = `${bundlesDir}/${fileName}`;
+            const existingSha = bundleShaMap.get(fileName) || null;
+
+            const newSha = await this._withRetry(() =>
+              this._putFileBuffer(
+                token,
+                owner,
+                repo,
+                branch,
+                bundlePath,
+                encBuf,
+                `sync: update encrypted bundle ${item.conversationId.slice(0, 8)} from ${config.deviceName || 'device'}`,
+                existingSha
+              )
+            );
+            if (newSha) bundleShaMap.set(fileName, newSha);
+          } else {
+            const totalChunks = Math.ceil(encBuf.length / this.chunkBytes);
+            bundleChunks = [];
+            for (let i = 0; i < totalChunks; i++) {
+              const start = i * this.chunkBytes;
+              const end = Math.min(start + this.chunkBytes, encBuf.length);
+              const sliceBuf = encBuf.subarray(start, end);
+              const partIdx = String(i).padStart(3, '0');
+              const partName = `${item.conversationId}.part${partIdx}.agyenc`;
+              const partPath = `${bundlesDir}/${partName}`;
+              const existingSha = bundleShaMap.get(partName) || null;
+
+              onProgress({
+                peerId: stats.peerId,
+                peerName: stats.peerName,
+                phase: 'push',
+                percent: Math.round(10 + ((completed + i / totalChunks) / totalTasks) * 80),
+                message: `正在分片加密上传 (${i + 1}/${totalChunks}): ${item.title}`,
+              });
+
+              const newSha = await this._withRetry(() =>
+                this._putFileBuffer(
+                  token,
+                  owner,
+                  repo,
+                  branch,
+                  partPath,
+                  sliceBuf,
+                  `sync: update bundle ${item.conversationId.slice(0, 8)} part ${i + 1}/${totalChunks} from ${config.deviceName || 'device'}`,
+                  existingSha
+                )
+              );
+              if (newSha) bundleShaMap.set(partName, newSha);
+              bundleChunks.push(partPath);
+            }
+          }
 
           updatedCloudMap[item.conversationId] = {
             ...item,
             bundlePath,
+            bundleChunks,
             bundleSha256: sha256Buffer(encBuf),
             bundleSize: encBuf.length,
             uploadedBy: config.deviceName || 'device',
@@ -466,7 +555,11 @@ class GitHubCloudSync {
           };
           manifestDirty = true;
           stats.pushed += 1;
-          onLog('success', `[GitHub] → 加密上传成功: ${item.title} (${(encBuf.length / 1024).toFixed(1)} KB)`);
+          const chunkNote = bundleChunks ? ` (${bundleChunks.length} 分片)` : '';
+          onLog(
+            'success',
+            `[GitHub] → 加密上传成功: ${item.title} (${(encBuf.length / 1024).toFixed(1)} KB${chunkNote})`
+          );
         } catch (err) {
           stats.errors.push(`上传 ${item.title} 失败: ${err.message}`);
           onLog('error', `[GitHub] 上传 ${item.title} 失败: ${err.message}`);
