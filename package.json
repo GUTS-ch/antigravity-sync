@@ -1,6 +1,6 @@
 {
   "name": "antigravity-sync",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "Antigravity 多终端聊天文件一键同步软件（GitHub 私有仓库端到端加密云同步 + 局域网/中继双模发现）",
   "main": "src/main.js",
   "scripts": {

@@ -10,7 +10,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square&logo=windows" alt="Platform" />
-  <img src="https://img.shields.io/badge/Version-v1.2.0-3B82F6?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-v1.2.3-3B82F6?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Encryption-AES--256--GCM-10B981?style=flat-square" alt="Encryption" />
   <img src="https://img.shields.io/badge/License-MIT-8B5CF6?style=flat-square" alt="License" />
 </p>
@@ -61,7 +61,7 @@ flowchart LR
 ## 📦 快速开始
 
 ### 1. 下载便携版（推荐）
-前往本仓库的 **[Releases](../../releases)** 页面下载最新的 `Antigravity-Sync-1.2.0-Portable.exe`，无需安装 Node.js 或 Python，双击即可运行。
+前往本仓库的 **[Releases](../../releases)** 页面下载最新的 `Antigravity-Sync-1.2.3-Portable.exe`，无需安装 Node.js 或 Python，双击即可运行。
 
 ### 2. 跨网络异步同步（推荐：GitHub 私有仓库）
 1. 打开 **Antigravity Sync**，先登录你的「同步账号」与「同步密钥」（多台电脑保持完全一致）。

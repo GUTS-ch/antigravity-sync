@@ -1,5 +1,14 @@
 # Changelog
 
+## [v1.2.3] - 2026-12-10
+### Fixed
+- **彻底解决 GitHub 60 秒 CDN 缓存导致的 `SHA-256 不匹配` 报错** (`src/core/githubSync.js`)：
+  - 所有 GitHub REST API 请求强制禁用缓存（`cache: 'no-store'` + `Cache-Control: no-cache`）。
+  - 上传加密包与分片时在 `manifest.enc` 中记录不可变的 **Git Blob SHA**（`bundleGitSha` / `bundleChunkGitShas`），拉取时优先直接通过内容寻址接口 `GET /git/blobs/{sha}` 下载，并自动解析分支最新 Commit SHA 拉取清单；对旧版清单命中缓存时自动回退 Blob SHA 重拉，彻底杜绝推送后 60 秒内跨端拉取撞缓存。
+- **加固侧边栏摘要与 FTS5 全文搜索索引备份还原** (`src/core/antigravityStore.js`)：
+  - `extractSummaryRecords` 新增锁冲突重试与 WAL 隔离副本回退读取，避免 Antigravity 运行期间漏读 `conversations_fts`。
+  - `mergeSummaryRecords` 改为动态匹配 `conversations_fts` 列结构；当拉取到旧版云端包缺少 FTS 索引时，自动基于对话标题与摘要合成基础 FTS5 搜索索引，确保下载后侧边栏搜索立即可用。
+
 ## [v1.2.2] - 2026-12-09
 ### Added
 - **本地同步状态账本（`.agy_sync_state.json`）** (`src/core/syncStateStore.js`)：记录每个对话上次同步的云端密文 SHA-256 与本机落盘哈希，彻底根治因 SQLite `VACUUM INTO` 压缩、WAL 时间戳或跨用户名路径重写导致的“反复重复拉取”死循环。
