@@ -95,6 +95,8 @@ function readConversationBody(dataDir, id) {
 function createMockGitHubApi() {
   const repos = new Map();
   let forceConflictOnce = false;
+  let staleContentsRawMode = false;
+  let blobHits = 0;
 
   const makeResponse = (status, body, isBinary = false) => ({
     ok: status >= 200 && status < 300,
@@ -128,8 +130,25 @@ function createMockGitHubApi() {
       if (repos.has(slug)) {
         return makeResponse(422, { message: 'Repository already exists' });
       }
-      repos.set(slug, { private: Boolean(payload.private), default_branch: 'main', files: new Map() });
+      repos.set(slug, { private: Boolean(payload.private), default_branch: 'main', files: new Map(), blobs: new Map(), headSha: 'commit-init-0' });
       return makeResponse(201, { full_name: slug, private: Boolean(payload.private), default_branch: 'main' });
+    }
+
+    const refMatch = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/git\/ref\/heads\/(.+)$/);
+    if (method === 'GET' && refMatch) {
+      const repo = repos.get(refMatch[1]);
+      if (!repo) return makeResponse(404, { message: 'Not Found' });
+      return makeResponse(200, { object: { sha: repo.headSha } });
+    }
+
+    const blobMatch = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/git\/blobs\/([^/]+)$/);
+    if (method === 'GET' && blobMatch) {
+      const repo = repos.get(blobMatch[1]);
+      if (!repo) return makeResponse(404, { message: 'Not Found' });
+      const b = repo.blobs.get(blobMatch[2]);
+      if (!b) return makeResponse(404, { message: 'Blob Not Found' });
+      blobHits += 1;
+      return makeResponse(200, b, true);
     }
 
     const repoMatch = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)$/);
@@ -151,6 +170,9 @@ function createMockGitHubApi() {
         if (entry) {
           const accept = headers.Accept || headers.accept || '';
           if (accept.includes('application/vnd.github.raw')) {
+            if (staleContentsRawMode) {
+              return makeResponse(200, Buffer.from('STALE_CDN_CACHED_BYTES'), true);
+            }
             return makeResponse(200, entry.buf, true);
           }
           return makeResponse(200, {
@@ -190,6 +212,8 @@ function createMockGitHubApi() {
         const buf = Buffer.from(payload.content, 'base64');
         const sha = crypto.createHash('sha1').update(buf).digest('hex');
         repo.files.set(filePath, { buf, sha });
+        repo.blobs.set(sha, buf);
+        repo.headSha = crypto.createHash('sha1').update(`${repo.headSha}:${sha}`).digest('hex');
         return makeResponse(existing ? 200 : 201, { content: { path: filePath, sha } });
       }
 
@@ -213,6 +237,12 @@ function createMockGitHubApi() {
     repos,
     triggerConflictOnce() {
       forceConflictOnce = true;
+    },
+    setStaleContentsRawMode(val) {
+      staleContentsRawMode = Boolean(val);
+    },
+    getBlobHits() {
+      return blobHits;
     },
   };
 }
@@ -427,7 +457,80 @@ async function runTests() {
     assert.equal(guardDiff.massDeleteBlocked, true, '必须触发批量防误删熔断');
     assert.equal(guardDiff.summary.deleteRemoteCount, 0, '触发熔断后绝不能删除云端');
     assert.ok(guardDiff.summary.pullCount >= 12, '触发熔断后应自动转为安全拉取恢复');
-    console.log('  ✓ [7/7] 批量防误删熔断保护测试通过');
+    console.log('  ✓ [7/9] 批量防误删熔断保护测试通过');
+
+    // 8. Test GitHub 60s CDN Stale Cache Bypass via immutable /git/blobs/{sha}
+    mockApi.setStaleContentsRawMode(true);
+    const hitsBefore = mockApi.getBlobHits();
+    addMockConversation(dirOffice, {
+      id: 'chat-cache-bust',
+      title: '缓存穿透测试对话',
+      stepCount: 7,
+      lastModifiedTime: new Date(Date.now() + 60000).toISOString(),
+      messageText: '刚推送1秒内立刻拉取的新鲜内容',
+      brainContent: '# Fresh Blob Content',
+    });
+    const freshPush = await gh.syncWithCloud(officeCfg);
+    assert.equal(freshPush.stats.pushed, 1);
+    assert.equal(freshPush.stats.errors.length, 0);
+
+    const freshPull = await gh.syncWithCloud(homeCfg);
+    assert.ok(freshPull.stats.pulled >= 1, '即使 /contents 返回60秒旧缓存，也必须通过 Blob SHA 准确拉取');
+    assert.equal(freshPull.stats.errors.length, 0);
+    assert.ok(mockApi.getBlobHits() > hitsBefore, '应命中不可变 /git/blobs/{sha} 接口');
+    assert.equal(readConversationBody(dirHome, 'chat-cache-bust'), '刚推送1秒内立刻拉取的新鲜内容');
+    mockApi.setStaleContentsRawMode(false);
+    console.log('  ✓ [8/9] GitHub 60秒缓存绕过（不可变 Git Blob SHA 精确拉取）测试通过');
+
+    // 9. Test FTS5 full-text search index restore + empty-FTS fallback synthesis
+    const { exportConversationBundle, importConversationBundle } = require('../src/core/antigravityStore');
+    const dirFtsSrc = createMockAntigravityDir('fts-src');
+    const dirFtsDst = createMockAntigravityDir('fts-dst');
+    try {
+      const ftsSchemaSql = `CREATE VIRTUAL TABLE conversations_fts USING fts5(
+        conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED,
+        chunk_last_step UNINDEXED, last_modified_time UNINDEXED, step_count UNINDEXED,
+        last_step_created_at UNINDEXED, archived UNINDEXED, user_step_byte_offsets UNINDEXED,
+        agent_step_byte_offsets UNINDEXED, title, workspace, project, user_body, agent_body
+      );`;
+      for (const d of [dirFtsSrc, dirFtsDst]) {
+        const sdb = new DatabaseSync(path.join(d, 'conversation_summaries.db'));
+        sdb.exec(ftsSchemaSql);
+        sdb.close();
+      }
+      addMockConversation(dirFtsSrc, {
+        id: 'chat-fts-1',
+        title: '侧边栏搜索索引验证',
+        stepCount: 5,
+        lastModifiedTime: '2026-12-10T06:00:00.000Z',
+        messageText: '关键词搜索测试正文',
+        brainContent: null,
+      });
+      // Case 9a: Source has NO FTS rows (like older cloud bundles) -> dst must synthesize fallback searchable FTS row!
+      const gzNoFts = exportConversationBundle(dirFtsSrc, 'chat-fts-1', { includeBrain: false });
+      importConversationBundle(dirFtsDst, gzNoFts, { createBackup: false });
+      const checkDst1 = new DatabaseSync(path.join(dirFtsDst, 'conversation_summaries.db'), { readOnly: true, readBigInts: true });
+      const synthCount = Number(checkDst1.prepare("SELECT count(*) as c FROM conversations_fts WHERE conversation_id = 'chat-fts-1'").get().c);
+      checkDst1.close();
+      assert.equal(synthCount, 1, '旧云端包缺少 FTS 时应自动合成基础搜索索引');
+
+      // Case 9b: Source HAS explicit FTS rows -> dst must replace and restore exact FTS rows!
+      const srcDb = new DatabaseSync(path.join(dirFtsSrc, 'conversation_summaries.db'));
+      srcDb.prepare(`INSERT INTO conversations_fts (conversation_id, chunk_index, chunk_first_step, chunk_last_step, last_modified_time, step_count, last_step_created_at, archived, user_step_byte_offsets, agent_step_byte_offsets, title, workspace, project, user_body, agent_body)
+        VALUES ('chat-fts-1', 0, 0, 4, 1796880000000000000, 5, 1796880000000000000, 0, '', '', '侧边栏搜索索引验证', '', '', '精准全文检索词 ALPHA', '回复正文 BETA')`).run();
+      srcDb.close();
+      const gzWithFts = exportConversationBundle(dirFtsSrc, 'chat-fts-1', { includeBrain: false });
+      importConversationBundle(dirFtsDst, gzWithFts, { createBackup: false });
+      const checkDst2 = new DatabaseSync(path.join(dirFtsDst, 'conversation_summaries.db'), { readOnly: true, readBigInts: true });
+      const ftsHit = checkDst2.prepare("SELECT title, user_body FROM conversations_fts WHERE conversations_fts MATCH 'ALPHA'").all();
+      checkDst2.close();
+      assert.equal(ftsHit.length, 1, '导入后应可直接通过 FTS5 MATCH 检索正文关键词');
+      console.log('  ✓ [9/9] FTS5 全文搜索索引还原与旧包兜底索引合成测试通过');
+    } finally {
+      fs.rmSync(dirFtsSrc, { recursive: true, force: true });
+      fs.rmSync(dirFtsDst, { recursive: true, force: true });
+    }
+    fs.rmSync(dirGuard, { recursive: true, force: true });
   } finally {
     fs.rmSync(dirOffice, { recursive: true, force: true });
     fs.rmSync(dirHome, { recursive: true, force: true });
