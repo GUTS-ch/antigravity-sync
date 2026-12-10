@@ -86,7 +86,9 @@ class GitHubCloudSync {
       Authorization: `Bearer ${String(token).trim()}`,
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'Antigravity-Sync/1.2.2',
+      'Cache-Control': 'no-cache',
+      Pragma: 'no-cache',
+      'User-Agent': 'Antigravity-Sync/1.2.3',
       ...extra,
     };
   }
@@ -95,7 +97,7 @@ class GitHubCloudSync {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
     try {
-      return await this.fetchFn(url, { ...init, signal: controller.signal });
+      return await this.fetchFn(url, { cache: 'no-store', ...init, signal: controller.signal });
     } catch (err) {
       if (err && (err.name === 'AbortError' || /aborted|timeout/i.test(err.message || ''))) {
         const timeoutErr = new Error(`网络请求超时 (${Math.round(this.requestTimeoutMs / 1000)}s)，请检查代理或网络状况`);
@@ -154,6 +156,41 @@ class GitHubCloudSync {
       throw err;
     }
     return json;
+  }
+
+  async _getBranchHeadSha(token, owner, repo, branch) {
+    try {
+      const ref = await this._apiJson(
+        token,
+        'GET',
+        `/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`
+      );
+      if (ref && ref.object && ref.object.sha) {
+        return String(ref.object.sha);
+      }
+    } catch {
+      // Fallback gracefully if branch is empty or server does not implement /git/ref
+    }
+    return null;
+  }
+
+  async _getBlobRawBuffer(token, owner, repo, blobSha) {
+    if (!blobSha) return null;
+    const url = `${this.apiBase}/repos/${owner}/${repo}/git/blobs/${encodeURIComponent(blobSha)}`;
+    const res = await this._fetchWithTimeout(url, {
+      method: 'GET',
+      headers: this._buildHeaders(token, { Accept: 'application/vnd.github.raw+json' }),
+    });
+
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      const err = new Error(formatFriendlyHttpError(res.status, txt.slice(0, 200)));
+      err.status = res.status;
+      throw err;
+    }
+    const arrBuf = await res.arrayBuffer();
+    return Buffer.from(arrBuf);
   }
 
   async _getFileMeta(token, owner, repo, branch, filePath) {
@@ -358,6 +395,7 @@ class GitHubCloudSync {
 
   /**
    * Fetch and decrypt the remote cloud manifest (including tombstones) from GitHub.
+   * Uses immutable branch HEAD commit SHA + cache: 'no-store' to avoid GitHub's 60s CDN cache.
    */
   async fetchCloudManifest(config) {
     const { owner, repo } = parseRepoSlug(config.githubRepo);
@@ -365,12 +403,16 @@ class GitHubCloudSync {
     const { keys, vaultDir } = this._getNamespace(config.accountId, config.syncKey);
     const manifestPath = `${vaultDir}/manifest.enc`;
 
+    const headCommitSha = await this._getBranchHeadSha(config.githubToken, owner, repo, branch);
+    const effectiveRef = headCommitSha || branch;
+
     const meta = await this._withRetry(() =>
-      this._getFileMeta(config.githubToken, owner, repo, branch, manifestPath)
+      this._getFileMeta(config.githubToken, owner, repo, effectiveRef, manifestPath)
     );
     if (!meta) {
       return {
         sha: null,
+        headCommitSha,
         data: {
           version: 1,
           updatedAt: 0,
@@ -385,9 +427,18 @@ class GitHubCloudSync {
     let encBuf;
     if (meta.content && meta.encoding === 'base64') {
       encBuf = Buffer.from(meta.content.replace(/\n/g, ''), 'base64');
+    } else if (meta.sha) {
+      encBuf = await this._withRetry(() =>
+        this._getBlobRawBuffer(config.githubToken, owner, repo, meta.sha)
+      );
+      if (!encBuf) {
+        encBuf = await this._withRetry(() =>
+          this._getFileRawBuffer(config.githubToken, owner, repo, effectiveRef, manifestPath)
+        );
+      }
     } else {
       encBuf = await this._withRetry(() =>
-        this._getFileRawBuffer(config.githubToken, owner, repo, branch, manifestPath)
+        this._getFileRawBuffer(config.githubToken, owner, repo, effectiveRef, manifestPath)
       );
     }
 
@@ -407,6 +458,7 @@ class GitHubCloudSync {
 
     return {
       sha: meta.sha || null,
+      headCommitSha,
       data: {
         version: 1,
         updatedAt: data.updatedAt || 0,
@@ -588,6 +640,66 @@ class GitHubCloudSync {
     }
 
     // ==================== 2. Pull missing or newer conversations from GitHub Cloud ====================
+    const effectivePullRef = remote.headCommitSha || branch;
+
+    const downloadBundleExact = async (filePath, gitBlobSha) => {
+      // Preferred: content-addressed immutable Git Blob API (100% immune to 60s CDN cache)
+      if (gitBlobSha) {
+        const viaBlob = await this._withRetry(() =>
+          this._getBlobRawBuffer(token, owner, repo, gitBlobSha)
+        );
+        if (viaBlob) return viaBlob;
+      }
+      // Fallback: raw contents API pinned to immutable HEAD commit SHA
+      return await this._withRetry(() =>
+        this._getFileRawBuffer(token, owner, repo, effectivePullRef, filePath)
+      );
+    };
+
+    const downloadItemEncryptedBuffer = async (item, forceFreshBlobLookup = false) => {
+      if (Array.isArray(item.bundleChunks) && item.bundleChunks.length > 0) {
+        const partBuffers = [];
+        const chunkShas = Array.isArray(item.bundleChunkGitShas) ? item.bundleChunkGitShas : [];
+        for (let i = 0; i < item.bundleChunks.length; i++) {
+          const partPath = item.bundleChunks[i];
+          onProgress({
+            peerId: stats.peerId,
+            peerName: stats.peerName,
+            phase: 'pull',
+            percent: progressPct(i / item.bundleChunks.length),
+            message: `(${completed + 1}/${totalTasks}) 拉取分片 ${i + 1}/${item.bundleChunks.length}: ${item.title}`,
+          });
+          let blobSha = chunkShas[i] || null;
+          if (forceFreshBlobLookup && !blobSha) {
+            const meta = await this._withRetry(() =>
+              this._getFileMeta(token, owner, repo, effectivePullRef, partPath)
+            );
+            blobSha = meta && meta.sha ? meta.sha : null;
+          }
+          const partBuf = await downloadBundleExact(partPath, blobSha);
+          if (!partBuf) {
+            throw new Error(`云端缺少分片 ${i + 1}/${item.bundleChunks.length}`);
+          }
+          partBuffers.push(partBuf);
+        }
+        return Buffer.concat(partBuffers);
+      }
+
+      const bundlePath = item.bundlePath || `${bundlesDir}/${item.conversationId}.agyenc`;
+      let blobSha = item.bundleGitSha || null;
+      if (forceFreshBlobLookup && !blobSha) {
+        const meta = await this._withRetry(() =>
+          this._getFileMeta(token, owner, repo, effectivePullRef, bundlePath)
+        );
+        blobSha = meta && meta.sha ? meta.sha : null;
+      }
+      const encBuf = await downloadBundleExact(bundlePath, blobSha);
+      if (!encBuf) {
+        throw new Error('云端找不到该对话的加密数据包');
+      }
+      return encBuf;
+    };
+
     for (const item of plan.toPull) {
       onProgress({
         peerId: stats.peerId,
@@ -597,35 +709,12 @@ class GitHubCloudSync {
         message: `(${completed + 1}/${totalTasks}) 正在从 GitHub 拉取: ${item.title}`,
       });
       try {
-        let encBuf;
-        if (Array.isArray(item.bundleChunks) && item.bundleChunks.length > 0) {
-          const partBuffers = [];
-          for (let i = 0; i < item.bundleChunks.length; i++) {
-            const partPath = item.bundleChunks[i];
-            onProgress({
-              peerId: stats.peerId,
-              peerName: stats.peerName,
-              phase: 'pull',
-              percent: progressPct(i / item.bundleChunks.length),
-              message: `(${completed + 1}/${totalTasks}) 拉取分片 ${i + 1}/${item.bundleChunks.length}: ${item.title}`,
-            });
-            const partBuf = await this._withRetry(() =>
-              this._getFileRawBuffer(token, owner, repo, branch, partPath)
-            );
-            if (!partBuf) {
-              throw new Error(`云端缺少分片 ${i + 1}/${item.bundleChunks.length}`);
-            }
-            partBuffers.push(partBuf);
-          }
-          encBuf = Buffer.concat(partBuffers);
-        } else {
-          const bundlePath = item.bundlePath || `${bundlesDir}/${item.conversationId}.agyenc`;
-          encBuf = await this._withRetry(() =>
-            this._getFileRawBuffer(token, owner, repo, branch, bundlePath)
-          );
-          if (!encBuf) {
-            throw new Error('云端找不到该对话的加密数据包');
-          }
+        let encBuf = await downloadItemEncryptedBuffer(item, false);
+
+        // Auto-recovery if an older manifest (without bundleGitSha) hit a stale mutable-ref cache
+        if (item.bundleSha256 && sha256Buffer(encBuf) !== item.bundleSha256) {
+          onLog('warn', `[GitHub] 检测到缓存校验不一致，正在通过 Blob SHA 重新拉取: ${item.title}`);
+          encBuf = await downloadItemEncryptedBuffer(item, true);
         }
 
         if (item.bundleSha256 && sha256Buffer(encBuf) !== item.bundleSha256) {
@@ -835,7 +924,9 @@ class GitHubCloudSync {
         }
 
         let bundlePath = null;
+        let bundleGitSha = null;
         let bundleChunks = null;
+        let bundleChunkGitShas = null;
         const keepNames = new Set();
 
         if (encBuf.length <= this.chunkBytes) {
@@ -856,10 +947,14 @@ class GitHubCloudSync {
               existingSha
             )
           );
-          if (newSha) bundleShaMap.set(fileName, newSha);
+          if (newSha) {
+            bundleShaMap.set(fileName, newSha);
+            bundleGitSha = newSha;
+          }
         } else {
           const totalChunks = Math.ceil(encBuf.length / this.chunkBytes);
           bundleChunks = [];
+          bundleChunkGitShas = [];
           for (let i = 0; i < totalChunks; i++) {
             const start = i * this.chunkBytes;
             const end = Math.min(start + this.chunkBytes, encBuf.length);
@@ -892,6 +987,7 @@ class GitHubCloudSync {
             );
             if (newSha) bundleShaMap.set(partName, newSha);
             bundleChunks.push(partPath);
+            bundleChunkGitShas.push(newSha || null);
           }
         }
 
@@ -902,7 +998,9 @@ class GitHubCloudSync {
         updatedCloudMap[item.conversationId] = {
           ...item,
           bundlePath,
+          bundleGitSha,
           bundleChunks,
+          bundleChunkGitShas,
           bundleSha256,
           bundleSize: encBuf.length,
           uploadedBy: config.deviceName || 'device',

@@ -401,42 +401,67 @@ function extractSummaryRecords(dataDir, conversationId) {
   const dbPath = path.join(dataDir, 'conversation_summaries.db');
   if (!fs.existsSync(dbPath)) return null;
 
-  let db;
-  try {
-    db = new DatabaseSync(dbPath, { readOnly: true, readBigInts: true });
-    db.exec('PRAGMA busy_timeout = 3000;');
-
-    const summaryRow = db
-      .prepare('SELECT * FROM conversation_summaries WHERE conversation_id = ?')
-      .get(conversationId);
-
-    let parentRow = null;
+  const readFromDbPath = (targetPath) => {
+    let db;
     try {
-      parentRow = db
-        .prepare('SELECT * FROM conversation_parents WHERE conversation_id = ?')
+      db = new DatabaseSync(targetPath, { readOnly: true, readBigInts: true });
+      db.exec('PRAGMA busy_timeout = 5000;');
+
+      const summaryRow = db
+        .prepare('SELECT * FROM conversation_summaries WHERE conversation_id = ?')
         .get(conversationId);
-    } catch {}
 
-    let ftsRows = [];
+      let parentRow = null;
+      try {
+        parentRow = db
+          .prepare('SELECT * FROM conversation_parents WHERE conversation_id = ?')
+          .get(conversationId);
+      } catch {}
+
+      let ftsRows = [];
+      try {
+        ftsRows = db
+          .prepare('SELECT * FROM conversations_fts WHERE conversation_id = ?')
+          .all(conversationId);
+      } catch {}
+
+      return {
+        summary: serializeRow(summaryRow),
+        parent: serializeRow(parentRow),
+        fts: ftsRows.map(serializeRow),
+      };
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch {}
+      }
+    }
+  };
+
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      ftsRows = db
-        .prepare('SELECT * FROM conversations_fts WHERE conversation_id = ?')
-        .all(conversationId);
-    } catch {}
+      return readFromDbPath(dbPath);
+    } catch {
+      if (attempt < 2) sleepSync(250 * (attempt + 1));
+    }
+  }
 
-    return {
-      summary: serializeRow(summaryRow),
-      parent: serializeRow(parentRow),
-      fts: ftsRows.map(serializeRow),
-    };
+  // Fallback: copy summaries DB + WAL/SHM to isolated temp dir to read cleanly while Antigravity is busy
+  const tmpDir = path.join(os.tmpdir(), `agy-sumread-${crypto.randomUUID()}`);
+  try {
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const copied = path.join(tmpDir, 'conversation_summaries.db');
+    fs.copyFileSync(dbPath, copied);
+    if (fs.existsSync(`${dbPath}-wal`)) fs.copyFileSync(`${dbPath}-wal`, `${copied}-wal`);
+    if (fs.existsSync(`${dbPath}-shm`)) fs.copyFileSync(`${dbPath}-shm`, `${copied}-shm`);
+    return readFromDbPath(copied);
   } catch {
     return null;
   } finally {
-    if (db) {
-      try {
-        db.close();
-      } catch {}
-    }
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {}
   }
 }
 
@@ -570,10 +595,12 @@ function mergeSummaryRecords(dataDir, conversationId, summaryRecords) {
       } catch {}
     }
 
-    if (Array.isArray(summaryRecords.fts) && summaryRecords.fts.length > 0) {
-      try {
-        db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?').run(conversationId);
-        const ftsCols = [
+    try {
+      const hasFtsTable = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE name = 'conversations_fts'")
+        .get();
+      if (hasFtsTable) {
+        const defaultFtsCols = [
           'conversation_id',
           'chunk_index',
           'chunk_first_step',
@@ -590,16 +617,65 @@ function mergeSummaryRecords(dataDir, conversationId, summaryRecords) {
           'user_body',
           'agent_body',
         ];
-        const placeholders = ftsCols.map(() => '?').join(', ');
-        const insertStmt = db.prepare(
-          `INSERT INTO conversations_fts (${ftsCols.join(', ')}) VALUES (${placeholders})`
-        );
-        for (const row of summaryRecords.fts) {
-          const vals = ftsCols.map((c) => deserializeSqliteValue(row[c]));
-          insertStmt.run(...vals);
+        const targetFtsCols = db
+          .prepare('PRAGMA table_info(conversations_fts)')
+          .all()
+          .map((c) => c.name);
+        const ftsCols = targetFtsCols.length > 0 ? targetFtsCols : defaultFtsCols;
+
+        if (Array.isArray(summaryRecords.fts) && summaryRecords.fts.length > 0) {
+          db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?').run(conversationId);
+          const placeholders = ftsCols.map(() => '?').join(', ');
+          const quotedCols = ftsCols.map((c) => `"${c}"`).join(', ');
+          const insertStmt = db.prepare(
+            `INSERT INTO conversations_fts (${quotedCols}) VALUES (${placeholders})`
+          );
+          for (const row of summaryRecords.fts) {
+            const vals = ftsCols.map((c) => deserializeSqliteValue(row[c]));
+            insertStmt.run(...vals);
+          }
+        } else if (summaryRecords.summary) {
+          // If an older cloud bundle had empty fts[], synthesize a baseline searchable row if none exists locally
+          const existingFts = db
+            .prepare('SELECT 1 FROM conversations_fts WHERE conversation_id = ? LIMIT 1')
+            .get(conversationId);
+          if (!existingFts) {
+            const s = summaryRecords.summary;
+            const titleStr = String(deserializeSqliteValue(s.title) || '');
+            const previewStr = String(deserializeSqliteValue(s.preview) || '');
+            const stepCountVal = BigInt(Number(deserializeSqliteValue(s.step_count) || 0));
+            const rawMod = deserializeSqliteValue(s.last_modified_time);
+            const parsedMs = rawMod ? Date.parse(String(rawMod)) : Date.now();
+            const modNs = BigInt(Number.isNaN(parsedMs) ? Date.now() : parsedMs) * 1000000n;
+            const wsStr = String(deserializeSqliteValue(s.workspace_uris) || '');
+            const projStr = String(deserializeSqliteValue(s.project_id) || '');
+
+            const fallbackValues = {
+              conversation_id: conversationId,
+              chunk_index: 0n,
+              chunk_first_step: 0n,
+              chunk_last_step: stepCountVal > 0n ? stepCountVal - 1n : 0n,
+              last_modified_time: modNs,
+              step_count: stepCountVal,
+              last_step_created_at: modNs,
+              archived: 0n,
+              user_step_byte_offsets: '',
+              agent_step_byte_offsets: '',
+              title: titleStr,
+              workspace: wsStr,
+              project: projStr,
+              user_body: previewStr,
+              agent_body: '',
+            };
+            const placeholders = ftsCols.map(() => '?').join(', ');
+            const quotedCols = ftsCols.map((c) => `"${c}"`).join(', ');
+            db.prepare(`INSERT INTO conversations_fts (${quotedCols}) VALUES (${placeholders})`).run(
+              ...ftsCols.map((c) => (c in fallbackValues ? fallbackValues[c] : ''))
+            );
+          }
         }
-      } catch {}
-    }
+      }
+    } catch {}
 
     db.exec('COMMIT;');
   } catch (err) {
