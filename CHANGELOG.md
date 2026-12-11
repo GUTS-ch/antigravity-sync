@@ -1,5 +1,15 @@
 # Changelog
 
+## [v1.2.4] - 2026-12-11
+### Fixed
+- **彻底修复跨用户名同步写坏嵌套 Protobuf 导致对话内容明显丢失的高危 Bug** (`src/core/pathRewriter.js`)：
+  - 根因：`rewriteProtobufBytes()` 此前在遇到 `wireType === 2` 字段时先调用 `tryDecodeCleanUtf8()`，导致字段 1 标签 `0x0A`（`\n`）或 `RunCommand`（`0x2A`/`0x32`）配合 32–127 字节长度前缀被误判为纯文本，直接替换路径后只改了外层长度、未更新内层长度 varint，致使 Antigravity 反序列化 `steps.step_payload` 时失败丢步。
+  - 修复：调整为**优先递归解析嵌套 Protobuf**，仅在非合法嵌套消息时才作为纯文本重写，并增加重写后线格式合法性校验，杜绝写出任何非法 Protobuf。
+  - 新增 **v1.2.3 遗留损坏 Protobuf 自动无损修复引擎**（`repairCorruptedProtobufBytes`）：在拉取导入与「🔧 修复本机文件路径」时自动检测并无损修复此前受损的嵌套消息内层长度 varint，并补齐 `file:///c%3A/` 编码盘符 URI 重映射。
+- **修复仅打开/查看对话就会触发误回推云端的问题** (`src/core/antigravityStore.js`)：
+  - 计算 `annotationHash` 时忽略易变的 `last_user_view_time:{...}`；当摘要库存在权威时间戳且无活跃 `-wal` 写入时，忽略 Antigravity 启动刷新的空 `.db` / `.pbtxt` `mtime`，防止无修改对话反复回推覆盖云端。
+  - 导入并重映射 `.db` 路径后自动执行 `VACUUM` 回收空闲页，避免数据库体积异常膨胀。
+
 ## [v1.2.3] - 2026-12-10
 ### Fixed
 - **彻底解决 GitHub 60 秒 CDN 缓存导致的 `SHA-256 不匹配` 报错** (`src/core/githubSync.js`)：
