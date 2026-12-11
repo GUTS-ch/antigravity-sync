@@ -58,12 +58,243 @@ function tryDecodeCleanUtf8(buf) {
 }
 
 /**
+ * Strictly validate that a Buffer is a structurally valid Protobuf wire-format message
+ * (at least 1 valid field, valid wire types 0/1/2/5, exact length bounds reaching EOF).
+ */
+function isValidProtobufWire(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return false;
+  let offset = 0;
+  let fieldCount = 0;
+  while (offset < buf.length) {
+    const tagRes = readVarint(buf, offset);
+    if (!tagRes) return false;
+    const tag = tagRes.value;
+    const wireType = Number(tag & 7n);
+    const fieldNumber = tag >> 3n;
+    if (fieldNumber < 1n || fieldNumber > 536870911n) return false;
+    offset = tagRes.nextOffset;
+    fieldCount += 1;
+
+    if (wireType === 0) {
+      const valRes = readVarint(buf, offset);
+      if (!valRes) return false;
+      offset = valRes.nextOffset;
+    } else if (wireType === 1) {
+      if (offset + 8 > buf.length) return false;
+      offset += 8;
+    } else if (wireType === 5) {
+      if (offset + 4 > buf.length) return false;
+      offset += 4;
+    } else if (wireType === 2) {
+      const lenRes = readVarint(buf, offset);
+      if (!lenRes) return false;
+      const len = Number(lenRes.value);
+      if (!Number.isSafeInteger(len) || len < 0 || lenRes.nextOffset + len > buf.length) return false;
+      offset = lenRes.nextOffset + len;
+    } else {
+      return false;
+    }
+  }
+  return fieldCount > 0 && offset === buf.length;
+}
+
+/**
+ * Attempt lossless self-healing of a single nested Protobuf slice that was previously
+ * corrupted by Antigravity Sync <= v1.2.3 (which rewrote paths inside raw protobuf wire bytes
+ * without updating inner length varints).
+ * Returns repaired Buffer if unambiguously recoverable, or null otherwise.
+ */
+function tryRepairCorruptedNestedSlice(slice) {
+  if (!Buffer.isBuffer(slice) || slice.length < 4) return null;
+  if (!slice.includes(Buffer.from('antigravity'))) return null;
+  if (isValidProtobufWire(slice)) return null;
+  // v1.2.3 only corrupted slices that passed tryDecodeCleanUtf8
+  if (tryDecodeCleanUtf8(slice) === null) return null;
+
+  // Pattern A & B: nested message starting with field 1 wireType 2 (tag 0x0a) + 1-byte printable ASCII length
+  if (slice[0] === 0x0a && slice[1] >= 0x20 && slice[1] <= 0x7f) {
+    const claimedLen = slice[1];
+    const rest = slice.subarray(2);
+    const restStr = rest.toString('utf8');
+
+    // Pattern A: single-field URI/path message { f1: "file:///..." | "C:\..." }
+    if (
+      claimedLen !== rest.length &&
+      Math.abs(claimedLen - rest.length) <= 64 &&
+      (restStr.startsWith('file:///') || /^[A-Za-z]:[\\/]Users[\\/]/i.test(restStr))
+    ) {
+      const cand = Buffer.concat([Buffer.from([0x0a]), encodeVarint(rest.length), rest]);
+      if (isValidProtobufWire(cand)) return cand;
+    }
+
+    // Pattern B: multi-field terminal/task message { f1: "<cmd with path>", f4: "<output>", ... }
+    const candidates = [];
+    const minLen = Math.max(1, claimedLen - 64);
+    const maxLen = Math.min(rest.length - 2, claimedLen + 64);
+    for (let newLen = minLen; newLen <= maxLen; newLen++) {
+      if (newLen === claimedLen) continue;
+      const f1Buf = rest.subarray(0, newLen);
+      const tailBuf = rest.subarray(newLen);
+      if (!f1Buf.includes(Buffer.from('.gemini')) || !f1Buf.includes(Buffer.from('antigravity'))) continue;
+      if (tailBuf.length < 2 || !isValidProtobufWire(tailBuf)) continue;
+      const cand = Buffer.concat([Buffer.from([0x0a]), encodeVarint(newLen), rest]);
+      if (isValidProtobufWire(cand)) {
+        candidates.push(cand);
+      }
+    }
+    if (candidates.length === 1) {
+      return candidates[0];
+    }
+  }
+
+  // Pattern C: RunCommand Any payload { f5 (0x2a): "<shell>", f6 (0x32): "<cmd with path>" }
+  if (slice[0] === 0x2a) {
+    const shellLenRes = readVarint(slice, 1);
+    if (shellLenRes) {
+      const shellLen = Number(shellLenRes.value);
+      const f6TagPos = shellLenRes.nextOffset + shellLen;
+      if (
+        shellLen >= 2 &&
+        shellLen <= 32 &&
+        f6TagPos + 2 < slice.length &&
+        slice[f6TagPos] === 0x32 &&
+        slice[f6TagPos + 1] >= 0x20 &&
+        slice[f6TagPos + 1] <= 0x7f
+      ) {
+        const shellStr = slice.subarray(shellLenRes.nextOffset, f6TagPos).toString('utf8');
+        if (/^[a-zA-Z0-9._-]+$/.test(shellStr)) {
+          const staleLen = slice[f6TagPos + 1];
+          const cmdBuf = slice.subarray(f6TagPos + 2);
+          if (
+            staleLen !== cmdBuf.length &&
+            Math.abs(staleLen - cmdBuf.length) <= 64 &&
+            cmdBuf.includes(Buffer.from('.gemini')) &&
+            cmdBuf.includes(Buffer.from('antigravity'))
+          ) {
+            const prefix = slice.subarray(0, f6TagPos + 1); // 0x2a <shellLen> <shell> 0x32
+            const cand = Buffer.concat([prefix, encodeVarint(cmdBuf.length), cmdBuf]);
+            if (isValidProtobufWire(cand)) return cand;
+          }
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Recursively scan a valid outer Protobuf binary message and losslessly repair any
+ * nested submessages previously corrupted by Antigravity Sync <= v1.2.3.
+ * Returns { valid: boolean, repaired: boolean, repairedCount: number, buffer: Buffer }.
+ */
+function repairCorruptedProtobufBytes(buf, depth = 0) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0 || depth > 32) {
+    return { valid: false, repaired: false, repairedCount: 0, buffer: buf };
+  }
+
+  let offset = 0;
+  let fieldCount = 0;
+  let repairedCount = 0;
+  const parts = [];
+
+  while (offset < buf.length) {
+    const fieldStart = offset;
+    const tagRes = readVarint(buf, offset);
+    if (!tagRes) return { valid: false, repaired: false, repairedCount: 0, buffer: buf };
+
+    const tag = tagRes.value;
+    const wireType = Number(tag & 7n);
+    const fieldNumber = tag >> 3n;
+    if (fieldNumber < 1n || fieldNumber > 536870911n) {
+      return { valid: false, repaired: false, repairedCount: 0, buffer: buf };
+    }
+
+    offset = tagRes.nextOffset;
+    fieldCount += 1;
+
+    if (wireType === 0) {
+      const valRes = readVarint(buf, offset);
+      if (!valRes) return { valid: false, repaired: false, repairedCount: 0, buffer: buf };
+      offset = valRes.nextOffset;
+      parts.push(buf.subarray(fieldStart, offset));
+    } else if (wireType === 1) {
+      if (offset + 8 > buf.length) return { valid: false, repaired: false, repairedCount: 0, buffer: buf };
+      offset += 8;
+      parts.push(buf.subarray(fieldStart, offset));
+    } else if (wireType === 5) {
+      if (offset + 4 > buf.length) return { valid: false, repaired: false, repairedCount: 0, buffer: buf };
+      offset += 4;
+      parts.push(buf.subarray(fieldStart, offset));
+    } else if (wireType === 2) {
+      const lenRes = readVarint(buf, offset);
+      if (!lenRes) return { valid: false, repaired: false, repairedCount: 0, buffer: buf };
+      const len = Number(lenRes.value);
+      if (!Number.isSafeInteger(len) || len < 0 || lenRes.nextOffset + len > buf.length) {
+        return { valid: false, repaired: false, repairedCount: 0, buffer: buf };
+      }
+
+      const slice = buf.subarray(lenRes.nextOffset, lenRes.nextOffset + len);
+      offset = lenRes.nextOffset + len;
+
+      let replacedSlice = null;
+      if (slice.length >= 4 && slice.includes(Buffer.from('antigravity'))) {
+        if (isValidProtobufWire(slice)) {
+          const nested = repairCorruptedProtobufBytes(slice, depth + 1);
+          if (nested.valid && nested.repaired) {
+            replacedSlice = nested.buffer;
+            repairedCount += nested.repairedCount;
+          }
+        } else {
+          const fixed = tryRepairCorruptedNestedSlice(slice);
+          if (fixed) {
+            replacedSlice = fixed;
+            repairedCount += 1;
+          }
+        }
+      }
+
+      if (replacedSlice !== null) {
+        const tagBuf = buf.subarray(fieldStart, tagRes.nextOffset);
+        const lenBuf = encodeVarint(replacedSlice.length);
+        parts.push(tagBuf, lenBuf, replacedSlice);
+      } else {
+        parts.push(buf.subarray(fieldStart, offset));
+      }
+    } else {
+      return { valid: false, repaired: false, repairedCount: 0, buffer: buf };
+    }
+  }
+
+  if (fieldCount === 0 || offset !== buf.length) {
+    return { valid: false, repaired: false, repairedCount: 0, buffer: buf };
+  }
+
+  if (repairedCount > 0) {
+    const outBuf = Buffer.concat(parts);
+    if (!isValidProtobufWire(outBuf)) {
+      return { valid: false, repaired: false, repairedCount: 0, buffer: buf };
+    }
+    return { valid: true, repaired: true, repairedCount, buffer: outBuf };
+  }
+
+  return { valid: true, repaired: false, repairedCount: 0, buffer: buf };
+}
+
+/**
  * Recursively parse a Protobuf binary message, rewrite matching UTF-8 string fields
  * using transformStr(str), and re-encode exact varint length prefixes at every level.
+ *
+ * CRITICAL: Always attempt nested Protobuf parsing BEFORE plain UTF-8 string matching!
+ * In Protobuf wire format, Field 1 WireType 2 has tag 0x0A ('\n') and lengths 32..127 are
+ * printable ASCII — so a nested message containing only a short path string passes
+ * tryDecodeCleanUtf8(). Rewriting it as a flat string without updating its inner length
+ * varint corrupts the protobuf wire format.
+ *
  * Returns { valid: boolean, changed: boolean, buffer: Buffer }.
  */
 function rewriteProtobufBytes(buf, transformStr, depth = 0) {
-  if (!Buffer.isBuffer(buf) || buf.length === 0 || depth > 20) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0 || depth > 32) {
     return { valid: false, changed: false, buffer: buf };
   }
 
@@ -118,20 +349,26 @@ function rewriteProtobufBytes(buf, transformStr, depth = 0) {
 
       let replacedSlice = null;
 
-      // 1. Check if this field is a clean UTF-8 string that needs path rewriting
-      const asStr = tryDecodeCleanUtf8(slice);
-      if (asStr !== null) {
-        const rewritten = transformStr(asStr);
-        if (rewritten !== asStr) {
-          replacedSlice = Buffer.from(rewritten, 'utf8');
+      // 1. Try recursively parsing/rewriting as a nested protobuf message FIRST
+      let isNestedMessage = false;
+      if (slice.length >= 2) {
+        const nested = rewriteProtobufBytes(slice, transformStr, depth + 1);
+        if (nested.valid) {
+          isNestedMessage = true;
+          if (nested.changed && isValidProtobufWire(nested.buffer)) {
+            replacedSlice = nested.buffer;
+          }
         }
       }
 
-      // 2. Otherwise, try recursively rewriting as a nested protobuf message
-      if (replacedSlice === null && slice.length >= 2) {
-        const nested = rewriteProtobufBytes(slice, transformStr, depth + 1);
-        if (nested.valid && nested.changed) {
-          replacedSlice = nested.buffer;
+      // 2. Only treat as a leaf UTF-8 string if it is NOT a valid nested protobuf message
+      if (!isNestedMessage) {
+        const asStr = tryDecodeCleanUtf8(slice);
+        if (asStr !== null) {
+          const rewritten = transformStr(asStr);
+          if (rewritten !== asStr) {
+            replacedSlice = Buffer.from(rewritten, 'utf8');
+          }
         }
       }
 
@@ -153,20 +390,37 @@ function rewriteProtobufBytes(buf, transformStr, depth = 0) {
     return { valid: false, changed: false, buffer: buf };
   }
 
+  if (anyChanged) {
+    const outBuf = Buffer.concat(parts);
+    if (depth === 0 && !isValidProtobufWire(outBuf)) {
+      return { valid: false, changed: false, buffer: buf };
+    }
+    return {
+      valid: true,
+      changed: true,
+      buffer: outBuf,
+    };
+  }
+
   return {
     valid: true,
-    changed: anyChanged,
-    buffer: anyChanged ? Buffer.concat(parts) : buf,
+    changed: false,
+    buffer: buf,
   };
 }
 
 // ==================== Path Remapping Rules ====================
 
-function encodePathForUri(p) {
+function encodePathForUri(p, encodeColon = false) {
   return p
     .replace(/\\/g, '/')
     .split('/')
-    .map((seg, i) => (i === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+    .map((seg, i) => {
+      if (i === 0 && /^[A-Za-z]:$/.test(seg)) {
+        return encodeColon ? `${seg[0].toLowerCase()}%3A` : seg;
+      }
+      return encodeURIComponent(seg);
+    })
     .join('/');
 }
 
@@ -177,14 +431,16 @@ function escapeRegExp(s) {
 /**
  * Create a string transformer that remaps Antigravity dataDir paths (and any other
  * Windows user's `.gemini/antigravity` path) to `targetDataDir`, preserving separator style
- * (raw `\`, JSON `\\`, forward `/`, and `file:///` URI encoding).
+ * (raw `\`, JSON `\\`, forward `/`, `file:///C:/...`, and VS Code `file:///c%3A/...` URI encoding).
  */
 function createAntigravityPathTransformer(targetDataDir, sourceDataDir = null) {
   const normTarget = path.resolve(targetDataDir);
   const targetBackslash = normTarget.replace(/\//g, '\\');
   const targetDoubleBackslash = targetBackslash.replace(/\\/g, '\\\\');
   const targetForward = normTarget.replace(/\\/g, '/');
-  const targetUriEncoded = encodePathForUri(targetForward);
+  const targetUriEncoded = encodePathForUri(targetForward, false);
+  const targetUriPctColon = encodePathForUri(targetForward, true);
+  const targetUriPctColonUpper = targetUriPctColon.replace(/^[a-z](?=%3A)/, (c) => c.toUpperCase());
 
   // Explicit sourceDataDir patterns (if provided and different from targetDataDir)
   const explicitRules = [];
@@ -194,11 +450,13 @@ function createAntigravityPathTransformer(targetDataDir, sourceDataDir = null) {
       const srcBack = normSrc.replace(/\//g, '\\');
       const srcDouble = srcBack.replace(/\\/g, '\\\\');
       const srcFwd = normSrc.replace(/\\/g, '/');
-      const srcUri = encodePathForUri(srcFwd);
+      const srcUri = encodePathForUri(srcFwd, false);
+      const srcUriPctColon = encodePathForUri(srcFwd, true);
 
       explicitRules.push(
         { re: new RegExp(escapeRegExp(srcDouble), 'gi'), rep: targetDoubleBackslash },
         { re: new RegExp(escapeRegExp(srcBack), 'gi'), rep: targetBackslash },
+        { re: new RegExp(escapeRegExp(srcUriPctColon), 'gi'), rep: targetUriPctColon },
         { re: new RegExp(escapeRegExp(srcUri), 'gi'), rep: targetUriEncoded },
         { re: new RegExp(escapeRegExp(srcFwd), 'gi'), rep: targetForward }
       );
@@ -207,9 +465,11 @@ function createAntigravityPathTransformer(targetDataDir, sourceDataDir = null) {
 
   // Generic Windows `.gemini/antigravity` matcher across different Windows usernames
   // Matches: C:\Users\<ANY>\.gemini\antigravity, C:\\Users\\<ANY>\\.gemini\\antigravity,
-  //          C:/Users/<ANY>/.gemini/antigravity, C:/Users/%XX/.gemini/antigravity
+  //          C:/Users/<ANY>/.gemini/antigravity, C:/Users/%XX/.gemini/antigravity,
+  //          c%3A/Users/%XX/.gemini/antigravity (VS Code / Antigravity URI format)
   const genericDoubleRe = /[A-Za-z]:\\\\Users\\\\[^\\/"'\r\n<>|\s]+\\\\\.gemini\\\\antigravity/gi;
   const genericBackRe = /[A-Za-z]:\\Users\\[^\\/"'\r\n<>|\s]+\\\.gemini\\antigravity/gi;
+  const genericPctColonRe = /[A-Za-z]%3A\/Users\/[^\\/"'\r\n<>|\s]+\/\.gemini\/antigravity/gi;
   const genericFwdRe = /[A-Za-z]:\/Users\/[^\\/"'\r\n<>|\s]+\/\.gemini\/antigravity/gi;
 
   return function transformString(str) {
@@ -231,6 +491,10 @@ function createAntigravityPathTransformer(targetDataDir, sourceDataDir = null) {
     out = out.replace(genericBackRe, (m) =>
       m.toLowerCase() === targetBackslash.toLowerCase() ? m : targetBackslash
     );
+    out = out.replace(genericPctColonRe, (m) => {
+      const desired = /^[A-Z]/.test(m) ? targetUriPctColonUpper : targetUriPctColon;
+      return m.toLowerCase() === desired.toLowerCase() ? m : desired;
+    });
     out = out.replace(genericFwdRe, (m, offset, full) => {
       // Check if preceded by file:/// or contains percent-encoding
       const prefix = full.slice(Math.max(0, offset - 8), offset).toLowerCase();
@@ -255,17 +519,20 @@ const BLOB_TABLES = [
 ];
 
 /**
- * Safely rewrite all embedded `.gemini/antigravity` paths inside a conversation SQLite DB.
- * Returns { modifiedRows, modifiedFields }.
+ * Safely repair any v1.2.3-corrupted nested protobufs and rewrite all embedded
+ * `.gemini/antigravity` paths inside a conversation SQLite DB.
+ * Returns { modifiedRows, modifiedFields, repairedFields }.
  */
-function rewriteConversationDbPaths(dbPath, targetDataDir, sourceDataDir = null) {
+function rewriteConversationDbPaths(dbPath, targetDataDir, sourceDataDir = null, options = {}) {
   if (!DatabaseSync || !fs.existsSync(dbPath)) {
-    return { modifiedRows: 0, modifiedFields: 0 };
+    return { modifiedRows: 0, modifiedFields: 0, repairedFields: 0 };
   }
 
+  const { compact = false } = options;
   const transformStr = createAntigravityPathTransformer(targetDataDir, sourceDataDir);
   let modifiedRows = 0;
   let modifiedFields = 0;
+  let repairedFields = 0;
 
   let db;
   try {
@@ -306,27 +573,41 @@ function rewriteConversationDbPaths(dbPath, targetDataDir, sourceDataDir = null)
               modifiedFields += 1;
             }
           } else if (val instanceof Uint8Array || Buffer.isBuffer(val)) {
-            const buf = Buffer.from(val);
+            let buf = Buffer.from(val);
             // Quick pre-check before protobuf parsing
             if (!buf.includes(Buffer.from('antigravity'))) continue;
 
-            // Try protobuf-safe rewrite first
+            let fieldChanged = false;
+
+            // Step 1: Self-heal any nested protobuf previously corrupted by <= v1.2.3
+            const repairRes = repairCorruptedProtobufBytes(buf);
+            if (repairRes.valid && repairRes.repaired) {
+              buf = repairRes.buffer;
+              repairedFields += repairRes.repairedCount;
+              fieldChanged = true;
+            }
+
+            // Step 2: Protobuf-safe path rewrite (nested messages prioritized over flat strings)
             const pbRes = rewriteProtobufBytes(buf, transformStr);
             if (pbRes.valid && pbRes.changed) {
-              updates.push(`"${col}" = ?`);
-              values.push(pbRes.buffer);
-              modifiedFields += 1;
-            } else if (!pbRes.valid) {
+              buf = pbRes.buffer;
+              fieldChanged = true;
+            } else if (!pbRes.valid && !fieldChanged) {
               // Fallback: if the blob is actually plain UTF-8 text (e.g. JSON)
               const asText = tryDecodeCleanUtf8(buf);
               if (asText !== null) {
                 const rewritten = transformStr(asText);
                 if (rewritten !== asText) {
-                  updates.push(`"${col}" = ?`);
-                  values.push(Buffer.from(rewritten, 'utf8'));
-                  modifiedFields += 1;
+                  buf = Buffer.from(rewritten, 'utf8');
+                  fieldChanged = true;
                 }
               }
+            }
+
+            if (fieldChanged) {
+              updates.push(`"${col}" = ?`);
+              values.push(buf);
+              modifiedFields += 1;
             }
           }
         }
@@ -340,6 +621,12 @@ function rewriteConversationDbPaths(dbPath, targetDataDir, sourceDataDir = null)
     }
 
     db.exec('COMMIT;');
+
+    if (compact && modifiedRows > 0) {
+      try {
+        db.exec('VACUUM;');
+      } catch {}
+    }
   } catch (err) {
     if (db) {
       try {
@@ -355,7 +642,7 @@ function rewriteConversationDbPaths(dbPath, targetDataDir, sourceDataDir = null)
     }
   }
 
-  return { modifiedRows, modifiedFields };
+  return { modifiedRows, modifiedFields, repairedFields };
 }
 
 // ==================== Brain Text Files & Summary DB Rewriter ====================
@@ -463,6 +750,7 @@ function repairLocalDataDirPaths(dataDir, options = {}) {
     scannedConversations: 0,
     repairedConversations: 0,
     modifiedDbFields: 0,
+    repairedProtobufFields: 0,
     modifiedBrainFiles: 0,
     repairedIds: [],
   };
@@ -478,12 +766,11 @@ function repairLocalDataDirPaths(dataDir, options = {}) {
     const dbPath = path.join(convDir, file);
     if (onProgress) onProgress({ index: i + 1, total: dbFiles.length, conversationId: id });
 
-    // Quick scan to avoid touching conversations that already match this machine
+    // Quick scan: check if DB contains antigravity references (may need path remap OR v1.2.3 protobuf self-heal)
     let needsDbCheck = false;
     try {
       const raw = fs.readFileSync(dbPath);
-      const rawStr = raw.toString('utf8');
-      if (transformStr(rawStr) !== rawStr) {
+      if (raw.includes(Buffer.from('antigravity'))) {
         needsDbCheck = true;
       }
     } catch {}
@@ -491,20 +778,35 @@ function repairLocalDataDirPaths(dataDir, options = {}) {
     let dbChanged = false;
     if (needsDbCheck) {
       const origDbStat = fs.statSync(dbPath);
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const backupDir = path.join(dataDir, '.sync_backups', `pathfix_${stamp}_${id.slice(0, 8)}`);
+      let backupCreated = false;
+
+      // Back up before modifying (remove backup if no changes end up being needed)
       if (createBackup) {
-        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-        const backupDir = path.join(dataDir, '.sync_backups', `pathfix_${stamp}_${id.slice(0, 8)}`);
         fs.mkdirSync(backupDir, { recursive: true });
         fs.copyFileSync(dbPath, path.join(backupDir, file));
+        if (fs.existsSync(`${dbPath}-wal`)) fs.copyFileSync(`${dbPath}-wal`, path.join(backupDir, `${file}-wal`));
+        if (fs.existsSync(`${dbPath}-shm`)) fs.copyFileSync(`${dbPath}-shm`, path.join(backupDir, `${file}-shm`));
+        backupCreated = true;
       }
-      const res = rewriteConversationDbPaths(dbPath, dataDir, null);
-      if (res.modifiedFields > 0) {
+
+      const res = rewriteConversationDbPaths(dbPath, dataDir, null, { compact: true });
+      if (res.modifiedFields > 0 || res.repairedFields > 0) {
         dbChanged = true;
         report.modifiedDbFields += res.modifiedFields;
+        report.repairedProtobufFields += res.repairedFields;
+      } else if (backupCreated) {
+        try {
+          fs.rmSync(backupDir, { recursive: true, force: true });
+        } catch {}
       }
-      try {
-        fs.utimesSync(dbPath, origDbStat.atime, origDbStat.mtime);
-      } catch {}
+
+      if (dbChanged) {
+        try {
+          fs.utimesSync(dbPath, origDbStat.atime, origDbStat.mtime);
+        } catch {}
+      }
     }
 
     // Rewrite brain text files
@@ -539,6 +841,9 @@ function repairLocalDataDirPaths(dataDir, options = {}) {
 }
 
 module.exports = {
+  isValidProtobufWire,
+  tryRepairCorruptedNestedSlice,
+  repairCorruptedProtobufBytes,
   rewriteProtobufBytes,
   createAntigravityPathTransformer,
   rewriteConversationDbPaths,

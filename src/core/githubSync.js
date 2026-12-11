@@ -88,7 +88,7 @@ class GitHubCloudSync {
       'X-GitHub-Api-Version': '2022-11-28',
       'Cache-Control': 'no-cache',
       Pragma: 'no-cache',
-      'User-Agent': 'Antigravity-Sync/1.2.3',
+      'User-Agent': 'Antigravity-Sync/1.2.4',
       ...extra,
     };
   }
@@ -738,7 +738,8 @@ class GitHubCloudSync {
         stateDirty = false;
 
         stats.pulled += 1;
-        onLog('success', `[GitHub] ← 拉取并合并成功: ${item.title}`);
+        const healNote = impRes.repairedDbFields > 0 ? `（已自动无损修复 ${impRes.repairedDbFields} 处旧版 Protobuf 损坏）` : '';
+        onLog('success', `[GitHub] ← 拉取并合并成功: ${item.title}${healNote}`);
         if (impRes.summaryWarning) {
           onLog('warn', `[GitHub] ⚠️ 摘要库写入受锁 (${item.title}): ${impRes.summaryWarning}，建议重启 Antigravity 后再次同步以刷新列表`);
         }

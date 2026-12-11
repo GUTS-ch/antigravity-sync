@@ -81,6 +81,21 @@ function computeBrainDigest(files) {
 }
 
 /**
+ * Compute a stable hash of an annotation `.pbtxt` file, stripping the volatile
+ * `last_user_view_time:{...}` field so merely opening/reading a conversation
+ * in Antigravity does not trigger unnecessary sync uploads.
+ */
+function computeNormalizedAnnotationHash(annBuf) {
+  if (!annBuf) return '';
+  const text = annBuf.toString('utf8');
+  const normalized = text
+    .replace(/\blast_user_view_time\s*:\s*\{[^}]*\}/g, '')
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+  return sha256Buffer(Buffer.from(normalized, 'utf8')).slice(0, 16);
+}
+
+/**
  * Read conversation_summaries.db rows as a Map<conversationId, summaryMeta>.
  */
 function readSummariesMap(dataDir) {
@@ -203,19 +218,28 @@ function scanSingleConversation(dataDir = DEFAULT_DATA_DIR, id, options = {}, pr
 
   const dbSize = (dbStat ? dbStat.size : 0) + (walStat ? walStat.size : 0);
   const annBuf = annStat ? fs.readFileSync(annPath) : null;
-  const annotationHash = annBuf ? sha256Buffer(annBuf).slice(0, 16) : '';
+  const annotationHash = computeNormalizedAnnotationHash(annBuf);
   const brainSize = brainFiles.reduce((acc, f) => acc + f.size, 0);
   const brainDigest = computeBrainDigest(brainFiles);
 
   const summary = summaries.get(id) || null;
-  const fileMtimeMs = Math.max(
-    dbStat ? dbStat.mtimeMs : 0,
-    walStat ? walStat.mtimeMs : 0,
-    annStat ? annStat.mtimeMs : 0,
-    ...brainFiles.map((f) => f.mtimeMs)
-  );
+  const brainMaxMtimeMs = brainFiles.length > 0 ? Math.max(...brainFiles.map((f) => f.mtimeMs)) : 0;
+  const hasLiveWal = Boolean(walStat && walStat.size > 0);
+  const summaryMs = summary && summary.lastModifiedMs ? summary.lastModifiedMs : 0;
 
-  const lastModifiedMs = Math.max(summary ? summary.lastModifiedMs : 0, Math.floor(fileMtimeMs));
+  // When conversation_summaries.db has an authoritative timestamp, ignore pure mtime touches
+  // on `.db` (SQLite WAL open/close on startup) and `.pbtxt` (`last_user_view_time` on view).
+  const lastModifiedMs =
+    summaryMs > 0
+      ? Math.max(summaryMs, hasLiveWal ? Math.floor(walStat.mtimeMs) : 0, Math.floor(brainMaxMtimeMs))
+      : Math.floor(
+          Math.max(
+            dbStat ? dbStat.mtimeMs : 0,
+            walStat ? walStat.mtimeMs : 0,
+            annStat ? annStat.mtimeMs : 0,
+            brainMaxMtimeMs
+          )
+        );
   const stepCount = summary ? summary.stepCount : 0;
 
   const contentHash = crypto
@@ -494,13 +518,17 @@ function exportConversationBundle(dataDir, conversationId, options = {}) {
     summaryRecords && summaryRecords.summary && summaryRecords.summary.last_modified_time
       ? Date.parse(String(summaryRecords.summary.last_modified_time.v || '')) || 0
       : 0;
-  const effectiveLastModifiedMs = Math.max(
-    summaryTs,
-    dbStat ? Math.floor(dbStat.mtimeMs) : 0,
-    walStat ? Math.floor(walStat.mtimeMs) : 0,
-    annStat ? Math.floor(annStat.mtimeMs) : 0,
-    ...brainFiles.map((f) => Math.floor(f.mtimeMs || 0))
-  );
+  const brainMaxMtimeMs = brainFiles.length > 0 ? Math.max(...brainFiles.map((f) => Math.floor(f.mtimeMs || 0))) : 0;
+  const hasLiveWal = Boolean(walStat && walStat.size > 0);
+  const effectiveLastModifiedMs =
+    summaryTs > 0
+      ? Math.max(summaryTs, hasLiveWal ? Math.floor(walStat.mtimeMs) : 0, brainMaxMtimeMs)
+      : Math.max(
+          dbStat ? Math.floor(dbStat.mtimeMs) : 0,
+          walStat ? Math.floor(walStat.mtimeMs) : 0,
+          annStat ? Math.floor(annStat.mtimeMs) : 0,
+          brainMaxMtimeMs
+        );
 
   const bundleObj = {
     version: 1,
@@ -836,8 +864,9 @@ function importConversationBundle(dataDir, gzipBuf, options = {}) {
   const sourceDataDir = bundle.sourceDataDir || null;
   const pathTransform = createAntigravityPathTransformer(dataDir, sourceDataDir);
 
-  // 1. Write conversation SQLite DB atomically & remap embedded absolute paths
+  // 1. Write conversation SQLite DB atomically, self-heal/remap embedded paths & compact freelist
   let remappedDbFields = 0;
+  let repairedDbFields = 0;
   if (bundle.dbB64) {
     const dbBuf = Buffer.from(bundle.dbB64, 'base64');
     if (bundle.dbSha256 && sha256Buffer(dbBuf) !== bundle.dbSha256) {
@@ -847,10 +876,11 @@ function importConversationBundle(dataDir, gzipBuf, options = {}) {
     const tmpPath = `${dbPath}.sync.tmp`;
     fs.writeFileSync(tmpPath, dbBuf);
 
-    // Remap source machine paths inside SQLite protobuf blobs before swapping into place
+    // Self-heal any legacy v1.2.3 corrupted protobufs & remap source machine paths before swapping into place
     try {
-      const rwRes = rewriteConversationDbPaths(tmpPath, dataDir, sourceDataDir);
+      const rwRes = rewriteConversationDbPaths(tmpPath, dataDir, sourceDataDir, { compact: true });
       remappedDbFields = rwRes.modifiedFields;
+      repairedDbFields = rwRes.repairedFields || 0;
     } catch {
       // Keep original snapshot if rewrite fails for any unexpected schema
     }
@@ -940,6 +970,7 @@ function importConversationBundle(dataDir, gzipBuf, options = {}) {
     restoredAnnotation: Boolean(bundle.annotationB64),
     restoredBrainFiles: Array.isArray(bundle.brainFiles) ? bundle.brainFiles.length : 0,
     remappedDbFields,
+    repairedDbFields,
     summaryMerged,
     summaryWarning,
   };
