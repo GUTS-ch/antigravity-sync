@@ -525,11 +525,41 @@ async function runTests() {
       const ftsHit = checkDst2.prepare("SELECT title, user_body FROM conversations_fts WHERE conversations_fts MATCH 'ALPHA'").all();
       checkDst2.close();
       assert.equal(ftsHit.length, 1, '导入后应可直接通过 FTS5 MATCH 检索正文关键词');
-      console.log('  ✓ [9/9] FTS5 全文搜索索引还原与旧包兜底索引合成测试通过');
+      console.log('  ✓ [9/10] FTS5 全文搜索索引还原与旧包兜底索引合成测试通过');
     } finally {
       fs.rmSync(dirFtsSrc, { recursive: true, force: true });
       fs.rmSync(dirFtsDst, { recursive: true, force: true });
     }
+
+    // 10. Test that merely VIEWING a conversation (last_user_view_time changed + .db mtime touched with 0-byte WAL)
+    //     does NOT trigger a phantom re-push back to GitHub Cloud!
+    const viewAnnPath = path.join(dirHome, 'annotations', 'chat-cache-bust.pbtxt');
+    const viewDbPath = path.join(dirHome, 'conversations', 'chat-cache-bust.db');
+    fs.writeFileSync(
+      viewAnnPath,
+      'title:"缓存穿透测试对话" last_user_view_time:{seconds:1796968586 nanos:819000000}\n',
+      'utf8'
+    );
+    // Sync once to baseline the title annotation
+    await gh.syncWithCloud(homeCfg);
+    await gh.syncWithCloud(officeCfg);
+
+    // Simulate user clicking the conversation on Home PC: updates last_user_view_time AND touches .db mtime + empty -wal
+    const futureTouch = new Date(Date.now() + 120000);
+    fs.writeFileSync(
+      viewAnnPath,
+      'title:"缓存穿透测试对话" last_user_view_time:{seconds:1796999999 nanos:123000000}\n',
+      'utf8'
+    );
+    fs.utimesSync(viewAnnPath, futureTouch, futureTouch);
+    fs.utimesSync(viewDbPath, futureTouch, futureTouch);
+    fs.writeFileSync(`${viewDbPath}-wal`, Buffer.alloc(0));
+
+    const afterViewSync = await gh.syncWithCloud(homeCfg);
+    assert.equal(afterViewSync.stats.pushed, 0, '仅打开查看对话（修改 last_user_view_time 和 .db mtime）绝不应触发回推云端');
+    assert.equal(afterViewSync.stats.pulled, 0, '仅打开查看对话也不应触发重复拉取');
+    console.log('  ✓ [10/10] 仅查看对话（last_user_view_time / 空 WAL 触碰 mtime）防误回推云端测试通过');
+
     fs.rmSync(dirGuard, { recursive: true, force: true });
   } finally {
     fs.rmSync(dirOffice, { recursive: true, force: true });
