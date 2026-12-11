@@ -397,10 +397,11 @@ function registerIpcHandlers() {
     const cfg = loadConfig();
     sendToRenderer('log', { ts: Date.now(), level: 'info', message: `开始扫描并修复 ${cfg.dataDir} 下的跨终端绝对路径...` });
     const report = repairLocalDataDirPaths(cfg.dataDir, { createBackup: true });
+    const healInfo = report.repairedProtobufFields > 0 ? `、自动无损修复 ${report.repairedProtobufFields} 处受损 Protobuf 字段` : '';
     sendToRenderer('log', {
       ts: Date.now(),
       level: report.repairedConversations > 0 ? 'success' : 'info',
-      message: `路径修复完成：扫描 ${report.scannedConversations} 个对话，修复 ${report.repairedConversations} 个对话（重映射 ${report.modifiedDbFields} 处数据库路径、${report.modifiedBrainFiles} 个附件文本），原文件已备份至 .sync_backups`,
+      message: `路径修复完成：扫描 ${report.scannedConversations} 个对话，修复 ${report.repairedConversations} 个对话（重映射 ${report.modifiedDbFields} 处数据库路径${healInfo}、${report.modifiedBrainFiles} 个附件文本），原文件已备份至 .sync_backups`,
     });
     if (syncNode) {
       sendToRenderer('local-changed', syncNode.getLocalManifest());
