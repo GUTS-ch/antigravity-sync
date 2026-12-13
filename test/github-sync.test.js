@@ -411,7 +411,7 @@ async function runTests() {
     });
     const bigPush = await chunkedGh.syncWithCloud(officeCfg);
     assert.equal(bigPush.stats.pushed, 1);
-    const initialChunks = [...repoFiles.keys()].filter((k) => k.includes('chat-large.part'));
+    const initialChunks = [...repoFiles.keys()].filter((k) => k.includes('chat-large') && k.includes('.part'));
     assert.ok(initialChunks.length >= 6, `应拆分为多个分片，实际 ${initialChunks.length}`);
 
     const bigPull = await chunkedGh.syncWithCloud(homeCfg);
@@ -429,7 +429,7 @@ async function runTests() {
     });
     const shrinkPush = await chunkedGh.syncWithCloud(officeCfg);
     assert.equal(shrinkPush.stats.pushed, 1);
-    const leftoverParts = [...repoFiles.keys()].filter((k) => k.includes('chat-large.part'));
+    const leftoverParts = [...repoFiles.keys()].filter((k) => k.includes('chat-large') && k.includes('.part'));
     assert.equal(leftoverParts.length, 0, '缩小后旧分片必须全部自动清理');
     console.log(`  ✓ [6/7] 大对话多分片上传重组 (${initialChunks.length}片) + 更新后自动清理旧分片 通过`);
 

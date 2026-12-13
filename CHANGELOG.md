@@ -1,5 +1,17 @@
 # Changelog
 
+## [v1.3.0] - 2026-12-13
+### Added
+- **SQLite 行级增量同步引擎（`AGYD`）** (`src/core/rowDigestStore.js`, `src/core/antigravityStore.js`, `src/core/githubSync.js`)：
+  - 为每个对话本地维护 7 张 Antigravity SQLite 表的逐行 SHA-256 摘要及 `brain/` 文件哈希（`.agy_sync_rows/<id>.json`）。继续已有对话时，仅导出/上传新增、历史变更（如后台任务状态更新）和被删行 + 变动的 `brain/` 产物，体积从几十/上百 MB 降至通常仅数 KB。
+  - 接收端在隔离临时副本中完成跨用户名嵌套 Protobuf 内存重写、事务合并、表结构与精确行数校验、`PRAGMA quick_check` 后再原子替换；仅 `brain/` 变动（0 行 SQLite 变更）时跳过重写 `.db`；任何基线偏差触发 `DeltaMismatchError` 自动无感回退全量基线拉取自愈；增量超过 15 次或累计超 15 MB 时自动压实为新基线并清理旧增量。
+- **`brain/` 大附件内容寻址去重（CAS）与噪声目录过滤** (`src/core/bundleFormat.js`, `src/core/antigravityStore.js`, `src/core/githubSync.js`)：
+  - 大于 64 KB 的 `brain/` 文件（如录屏 `.mp4`、截图 `.png`、3D 模型 `.glb`）按内容 SHA-256 独立加密存储于 `vault/<ns>/blobs/`，云端与本地磁盘双向去重（同一附件全仓库仅上传一次，本地已有同哈希文件时拉取零下载），并按最终清单引用计数安全垃圾回收孤立附件。
+  - 自动跳过 `brain/` 下的 `node_modules`、`.git`、`__pycache__`、`.venv`、`venv` 噪声目录。
+- **二进制 v2 数据包封装（`AGYB`）+ Git Data API 并发上传与单次原子提交** (`src/core/bundleFormat.js`, `src/core/githubSync.js`)：
+  - 取代 v1 的整包 JSON+Base64，消除二进制媒体与 SQLite 的 +33% 膨胀，对 `.mp4/.png/.jpg/.webp/.glb/.zip/.pdf` 等已压缩格式跳过 gzip，并压缩 v2 头部元数据；100% 向下兼容旧版 `v1.2.x` 云端数据并支持平滑升级。
+  - 推送时使用 Git Data API（`POST /git/blobs` 4 路并发上传分片与 CAS 附件 + `POST /git/trees` + `POST /git/commits` + `PATCH /git/refs/heads/{branch}`），将多对话上传、旧文件清理、孤立附件 GC 与 `manifest.enc` 合并为**单次原子 Commit**，遇到 409/422 并发冲突自动合并树重试且无需重传数据块；空仓库或受限环境自动无缝回退 `/contents/` 接口。
+
 ## [v1.2.4] - 2026-12-11
 ### Fixed
 - **彻底修复跨用户名同步写坏嵌套 Protobuf 导致对话内容明显丢失的高危 Bug** (`src/core/pathRewriter.js`)：

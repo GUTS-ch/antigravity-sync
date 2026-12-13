@@ -1,11 +1,23 @@
-const { deriveAccountKeys, encryptBuffer, decryptBuffer, sha256Buffer } = require('./crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { deriveAccountKeys, encryptBuffer, decryptBuffer, sha256Buffer, sha256File } = require('./crypto');
 const {
   scanSingleConversation,
   scanConversations,
-  exportConversationBundle,
+  exportConversationBundleV2,
+  inspectBundleCasRefs,
+  computeBrainFileHashes,
   importConversationBundle,
   deleteLocalConversation,
 } = require('./antigravityStore');
+const { compressSelective, decompressSelective } = require('./bundleFormat');
+const {
+  loadConvSyncMeta,
+  saveConvSyncMeta,
+  deleteConvSyncMeta,
+  computeDbRowState,
+} = require('./rowDigestStore');
 const { computeSyncPlan } = require('./diffEngine');
 const { loadSyncState, saveSyncState } = require('./syncStateStore');
 
@@ -13,6 +25,9 @@ const DEFAULT_API_BASE = 'https://api.github.com';
 const DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB ciphertext (~5.3 MB base64 JSON), safely below GitHub's edge HTTP body limit
 const MAX_SINGLE_CONVERSATION_BYTES = 300 * 1024 * 1024; // Up to 300 MB via automatic chunking
 const DEFAULT_REQUEST_TIMEOUT_MS = 60000; // 60s timeout per request to avoid infinite hangs on flaky proxies
+const DEFAULT_CONCURRENCY = 4; // Parallel blob uploads/downloads via Git Data API
+const MAX_DELTAS_PER_BASE = 15; // Automatically compact into a fresh v2 base snapshot after 15 deltas
+const MAX_CUMULATIVE_DELTA_BYTES = 15 * 1024 * 1024;
 const TOMBSTONE_RETENTION_MS = 180 * 24 * 60 * 60 * 1000; // Keep tombstones for 180 days
 
 function getDefaultFetch() {
@@ -63,12 +78,49 @@ function formatFriendlyHttpError(status, rawMsg) {
 }
 
 /**
- * GitHub Private Repository E2EE Cloud Sync Engine (v1.2.2).
- * - Zero `git` CLI dependency (pure GitHub REST API over HTTPS).
- * - Automatically uses Electron's `net.fetch` so system proxies (FlClash, etc.) work out of the box.
- * - Cryptographic sync baseline (`.agy_sync_state.json`) prevents repeated re-pull loops.
- * - Supports bidirectional delete sync via tombstones + automatic orphan chunk cleanup + pre-delete backup.
- * - All manifests and conversation bundles are AES-256-GCM encrypted before leaving the local machine.
+ * Bounded concurrency worker pool preserving output order.
+ */
+async function runWithConcurrency(items, limit, workerFn) {
+  const results = new Array(items.length);
+  if (items.length === 0) return results;
+  let nextIdx = 0;
+  const workers = [];
+  const count = Math.max(1, Math.min(limit, items.length));
+  for (let w = 0; w < count; w++) {
+    workers.push(
+      (async () => {
+        while (true) {
+          const i = nextIdx++;
+          if (i >= items.length) break;
+          results[i] = await workerFn(items[i], i);
+        }
+      })()
+    );
+  }
+  await Promise.all(workers);
+  return results;
+}
+
+function computeHeadVersionSha256(baseId, baseBundleSha256, deltas) {
+  if (!Array.isArray(deltas) || deltas.length === 0) {
+    return baseBundleSha256 || '';
+  }
+  const latest = deltas[deltas.length - 1];
+  return sha256Buffer(Buffer.from(`${baseId || ''}:${baseBundleSha256 || ''}:${latest.seq}:${latest.sha256 || ''}`, 'utf8'));
+}
+
+function formatSizeShort(bytes) {
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+/**
+ * GitHub Private Repository E2EE Cloud Sync Engine (v1.3.0).
+ * - Binary framed v2 bundles (`AGYB`) eliminating JSON+Base64 +33% bloat.
+ * - Content-addressed storage (CAS) deduplication for large brain/ attachments (> 64 KB).
+ * - SQLite row-level delta sync (`AGYD`) for sub-second incremental continuation sync.
+ * - Git Data API parallel blob uploads (`POST /git/blobs`) + single atomic tree commit per checkpoint.
+ * - 100% backward compatible with legacy v1.2.x cloud vaults and `/contents/` fallback.
  */
 class GitHubCloudSync {
   constructor(options = {}) {
@@ -76,6 +128,9 @@ class GitHubCloudSync {
     this.fetchFn = options.fetchImpl || getDefaultFetch();
     this.chunkBytes = Number(options.chunkBytes) || DEFAULT_CHUNK_BYTES;
     this.requestTimeoutMs = Number(options.requestTimeoutMs) || DEFAULT_REQUEST_TIMEOUT_MS;
+    this.concurrency = Math.max(1, Number(options.concurrency) || DEFAULT_CONCURRENCY);
+    this.maxDeltasPerBase = Number(options.maxDeltasPerBase) || MAX_DELTAS_PER_BASE;
+    this.casMinBytes = options.casMinBytes !== undefined ? Number(options.casMinBytes) : undefined;
   }
 
   _buildHeaders(token, extra = {}) {
@@ -88,7 +143,7 @@ class GitHubCloudSync {
       'X-GitHub-Api-Version': '2022-11-28',
       'Cache-Control': 'no-cache',
       Pragma: 'no-cache',
-      'User-Agent': 'Antigravity-Sync/1.2.4',
+      'User-Agent': 'Antigravity-Sync/1.3.0',
       ...extra,
     };
   }
@@ -158,6 +213,8 @@ class GitHubCloudSync {
     return json;
   }
 
+  // ==================== Git Data API Helpers ====================
+
   async _getBranchHeadSha(token, owner, repo, branch) {
     try {
       const ref = await this._apiJson(
@@ -168,11 +225,109 @@ class GitHubCloudSync {
       if (ref && ref.object && ref.object.sha) {
         return String(ref.object.sha);
       }
-    } catch {
-      // Fallback gracefully if branch is empty or server does not implement /git/ref
-    }
+    } catch {}
     return null;
   }
+
+  async _getCommitTreeSha(token, owner, repo, commitSha) {
+    if (!commitSha) return null;
+    try {
+      const commit = await this._apiJson(
+        token,
+        'GET',
+        `/repos/${owner}/${repo}/git/commits/${encodeURIComponent(commitSha)}`
+      );
+      if (commit && commit.tree && commit.tree.sha) {
+        return String(commit.tree.sha);
+      }
+    } catch {}
+    return null;
+  }
+
+  async _createGitBlob(token, owner, repo, buf) {
+    const res = await this._apiJson(token, 'POST', `/repos/${owner}/${repo}/git/blobs`, {
+      content: buf.toString('base64'),
+      encoding: 'base64',
+    });
+    if (!res || !res.sha) {
+      throw new Error('GitHub 创建 Git Blob 未返回有效 SHA');
+    }
+    return String(res.sha);
+  }
+
+  async _getGitTreePathsMap(token, owner, repo, treeSha, prefix) {
+    if (!treeSha) return null;
+    try {
+      const res = await this._withRetry(() =>
+        this._apiJson(token, 'GET', `/repos/${owner}/${repo}/git/trees/${encodeURIComponent(treeSha)}?recursive=1`)
+      );
+      if (!res || !Array.isArray(res.tree) || res.truncated) {
+        return null;
+      }
+      const map = new Map();
+      const normPrefix = prefix ? `${prefix.replace(/\/+$/, '')}/` : '';
+      for (const node of res.tree) {
+        if (node && node.type === 'blob' && node.path && node.sha) {
+          if (!normPrefix || node.path.startsWith(normPrefix)) {
+            map.set(node.path, node.sha);
+          }
+        }
+      }
+      return map;
+    } catch {
+      return null;
+    }
+  }
+
+  async _commitGitTreeAtomic(token, owner, repo, branch, parentCommitSha, baseTreeSha, additionsMap, deletionsSet, message) {
+    const treeEntries = [];
+    for (const [filePath, blobSha] of additionsMap.entries()) {
+      treeEntries.push({
+        path: filePath,
+        mode: '100644',
+        type: 'blob',
+        sha: blobSha,
+      });
+    }
+    for (const delPath of deletionsSet) {
+      if (additionsMap.has(delPath)) continue;
+      treeEntries.push({
+        path: delPath,
+        mode: '100644',
+        type: 'blob',
+        sha: null,
+      });
+    }
+    if (treeEntries.length === 0) {
+      return { commitSha: parentCommitSha, treeSha: baseTreeSha };
+    }
+
+    const newTree = await this._withRetry(() =>
+      this._apiJson(token, 'POST', `/repos/${owner}/${repo}/git/trees`, {
+        base_tree: baseTreeSha,
+        tree: treeEntries,
+      })
+    );
+
+    const newCommit = await this._withRetry(() =>
+      this._apiJson(token, 'POST', `/repos/${owner}/${repo}/git/commits`, {
+        message,
+        tree: newTree.sha,
+        parents: [parentCommitSha],
+      })
+    );
+
+    await this._apiJson(
+      token,
+      'PATCH',
+      `/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`,
+      { sha: newCommit.sha, force: false }
+    );
+
+    return { commitSha: newCommit.sha, treeSha: newTree.sha };
+  }
+
+  // ==================== Blob & Legacy Contents API Helpers ====================
 
   async _getBlobRawBuffer(token, owner, repo, blobSha) {
     if (!blobSha) return null;
@@ -240,7 +395,7 @@ class GitHubCloudSync {
       if (Array.isArray(items)) {
         for (const item of items) {
           if (item && item.type === 'file' && item.name && item.sha) {
-            map.set(item.name, item.sha);
+            map.set(`${dirPath}/${item.name}`, item.sha);
           }
         }
       }
@@ -273,7 +428,6 @@ class GitHubCloudSync {
       const res = await doPut(sha);
       return res && res.content ? res.content.sha : null;
     } catch (err) {
-      // Handle stale SHA (409 Conflict / 422 sha mismatch) cleanly by re-fetching latest SHA once
       if (err.status === 409 || err.status === 422) {
         const latest = await this._getFileMeta(token, owner, repo, branch, filePath);
         const retryRes = await doPut(latest && latest.sha ? latest.sha : null);
@@ -288,7 +442,7 @@ class GitHubCloudSync {
     let sha = existingSha;
     if (!sha) {
       const existing = await this._getFileMeta(token, owner, repo, branch, filePath);
-      if (!existing || !existing.sha) return false; // Already gone
+      if (!existing || !existing.sha) return false;
       sha = existing.sha;
     }
 
@@ -327,9 +481,8 @@ class GitHubCloudSync {
     return `github:${fullName}:${branch}:${vaultDir}`;
   }
 
-  /**
-   * Verify GitHub PAT and repository status.
-   */
+  // ==================== Public Connection & Manifest Methods ====================
+
   async testConnection(config) {
     const token = config.githubToken;
     const user = await this._withRetry(() => this._apiJson(token, 'GET', '/user'), 1);
@@ -358,9 +511,6 @@ class GitHubCloudSync {
     return result;
   }
 
-  /**
-   * One-click create a private GitHub repository for encrypted chat sync.
-   */
   async createPrivateVaultRepo(token, repoName = 'antigravity-chat-vault') {
     const cleanName = String(repoName || 'antigravity-chat-vault')
       .trim()
@@ -393,10 +543,6 @@ class GitHubCloudSync {
     }
   }
 
-  /**
-   * Fetch and decrypt the remote cloud manifest (including tombstones) from GitHub.
-   * Uses immutable branch HEAD commit SHA + cache: 'no-store' to avoid GitHub's 60s CDN cache.
-   */
   async fetchCloudManifest(config) {
     const { owner, repo } = parseRepoSlug(config.githubRepo);
     const branch = (config.githubBranch || 'main').trim();
@@ -414,11 +560,12 @@ class GitHubCloudSync {
         sha: null,
         headCommitSha,
         data: {
-          version: 1,
+          version: 2,
           updatedAt: 0,
           updatedByDevice: '',
           conversations: {},
           tombstones: {},
+          blobs: {},
         },
         manifestArray: [],
       };
@@ -452,6 +599,7 @@ class GitHubCloudSync {
     const data = JSON.parse(plainBuf.toString('utf8'));
     const conversationsMap = (data && data.conversations) || {};
     const tombstonesMap = (data && data.tombstones) || {};
+    const blobsMap = (data && data.blobs) || {};
     const manifestArray = Object.values(conversationsMap).sort(
       (a, b) => (b.lastModifiedMs || 0) - (a.lastModifiedMs || 0)
     );
@@ -460,19 +608,17 @@ class GitHubCloudSync {
       sha: meta.sha || null,
       headCommitSha,
       data: {
-        version: 1,
+        version: data.version || 1,
         updatedAt: data.updatedAt || 0,
         updatedByDevice: data.updatedByDevice || '',
         conversations: conversationsMap,
         tombstones: tombstonesMap,
+        blobs: blobsMap,
       },
       manifestArray,
     };
   }
 
-  /**
-   * Preview bidirectional sync diff between local Antigravity store and GitHub Cloud.
-   */
   async previewCloudDiff(config) {
     const { fullName } = parseRepoSlug(config.githubRepo);
     const branch = (config.githubBranch || 'main').trim();
@@ -503,13 +649,13 @@ class GitHubCloudSync {
         updatedByDevice: remote.data.updatedByDevice,
         cloudCount: remote.manifestArray.length,
         tombstoneCount: Object.keys(remote.data.tombstones || {}).length,
+        casBlobCount: Object.keys(remote.data.blobs || {}).length,
       },
     };
   }
 
-  /**
-   * Perform full bidirectional encrypted incremental sync (including delete propagation) with GitHub private repo.
-   */
+  // ==================== Full Bidirectional Incremental Cloud Sync ====================
+
   async syncWithCloud(config, callbacks = {}) {
     const onProgress = typeof callbacks.onProgress === 'function' ? callbacks.onProgress : () => {};
     const onLog = typeof callbacks.onLog === 'function' ? callbacks.onLog : () => {};
@@ -520,6 +666,7 @@ class GitHubCloudSync {
     const { keys, vaultDir } = this._getNamespace(config.accountId, config.syncKey);
     const scopeKey = this._getScopeKey(fullName, branch, vaultDir);
     const bundlesDir = `${vaultDir}/bundles`;
+    const blobsDir = `${vaultDir}/blobs`;
     const manifestPath = `${vaultDir}/manifest.enc`;
     const scanOpts = {
       includeBrain: config.includeBrain !== false,
@@ -530,7 +677,11 @@ class GitHubCloudSync {
       peerId: 'github-cloud',
       peerName: `GitHub 云端 (${fullName})`,
       pushed: 0,
+      pushedDeltas: 0,
       pulled: 0,
+      pulledDeltas: 0,
+      casUploaded: 0,
+      casReused: 0,
       deletedRemote: 0,
       deletedLocal: 0,
       skipped: 0,
@@ -546,6 +697,7 @@ class GitHubCloudSync {
     });
 
     const localManifest = scanConversations(config.dataDir, scanOpts);
+    const localMap = new Map(localManifest.map((c) => [c.conversationId, c]));
     const remote = await this.fetchCloudManifest(config);
     const syncState = loadSyncState(config.dataDir, scopeKey);
     let stateDirty = false;
@@ -568,7 +720,7 @@ class GitHubCloudSync {
       );
     }
 
-    // Lock in baseline for all already-in-sync conversations (smooth upgrade from v1.2.1!)
+    // Lock in baseline for all already-in-sync conversations
     for (const pair of plan.inSync) {
       const id = pair.conversationId;
       const localItem = pair.local;
@@ -639,36 +791,23 @@ class GitHubCloudSync {
       completed += 1;
     }
 
-    // ==================== 2. Pull missing or newer conversations from GitHub Cloud ====================
+    // ==================== 2. Pull missing or newer conversations (Delta fast-forward + parallel CAS) ====================
     const effectivePullRef = remote.headCommitSha || branch;
+    const remoteBlobsMap = remote.data.blobs || {};
 
-    const downloadBundleExact = async (filePath, gitBlobSha) => {
-      // Preferred: content-addressed immutable Git Blob API (100% immune to 60s CDN cache)
+    const downloadExact = async (filePath, gitBlobSha) => {
       if (gitBlobSha) {
-        const viaBlob = await this._withRetry(() =>
-          this._getBlobRawBuffer(token, owner, repo, gitBlobSha)
-        );
+        const viaBlob = await this._withRetry(() => this._getBlobRawBuffer(token, owner, repo, gitBlobSha));
         if (viaBlob) return viaBlob;
       }
-      // Fallback: raw contents API pinned to immutable HEAD commit SHA
-      return await this._withRetry(() =>
-        this._getFileRawBuffer(token, owner, repo, effectivePullRef, filePath)
-      );
+      return await this._withRetry(() => this._getFileRawBuffer(token, owner, repo, effectivePullRef, filePath));
     };
 
-    const downloadItemEncryptedBuffer = async (item, forceFreshBlobLookup = false) => {
-      if (Array.isArray(item.bundleChunks) && item.bundleChunks.length > 0) {
-        const partBuffers = [];
-        const chunkShas = Array.isArray(item.bundleChunkGitShas) ? item.bundleChunkGitShas : [];
-        for (let i = 0; i < item.bundleChunks.length; i++) {
-          const partPath = item.bundleChunks[i];
-          onProgress({
-            peerId: stats.peerId,
-            peerName: stats.peerName,
-            phase: 'pull',
-            percent: progressPct(i / item.bundleChunks.length),
-            message: `(${completed + 1}/${totalTasks}) 拉取分片 ${i + 1}/${item.bundleChunks.length}: ${item.title}`,
-          });
+    const downloadEncryptedDescriptor = async (desc, label, forceFreshBlobLookup = false, onChunkDone = null) => {
+      if (Array.isArray(desc.chunks) && desc.chunks.length > 0) {
+        const chunkShas = Array.isArray(desc.chunkGitShas) ? desc.chunkGitShas : [];
+        let doneCount = 0;
+        const partBuffers = await runWithConcurrency(desc.chunks, this.concurrency, async (partPath, i) => {
           let blobSha = chunkShas[i] || null;
           if (forceFreshBlobLookup && !blobSha) {
             const meta = await this._withRetry(() =>
@@ -676,28 +815,104 @@ class GitHubCloudSync {
             );
             blobSha = meta && meta.sha ? meta.sha : null;
           }
-          const partBuf = await downloadBundleExact(partPath, blobSha);
+          const partBuf = await downloadExact(partPath, blobSha);
           if (!partBuf) {
-            throw new Error(`云端缺少分片 ${i + 1}/${item.bundleChunks.length}`);
+            throw new Error(`云端缺少分片 ${i + 1}/${desc.chunks.length} (${label})`);
           }
-          partBuffers.push(partBuf);
-        }
+          doneCount += 1;
+          if (onChunkDone) onChunkDone(doneCount, desc.chunks.length);
+          return partBuf;
+        });
         return Buffer.concat(partBuffers);
       }
 
-      const bundlePath = item.bundlePath || `${bundlesDir}/${item.conversationId}.agyenc`;
-      let blobSha = item.bundleGitSha || null;
+      const filePath = desc.path;
+      let blobSha = desc.gitSha || null;
       if (forceFreshBlobLookup && !blobSha) {
         const meta = await this._withRetry(() =>
-          this._getFileMeta(token, owner, repo, effectivePullRef, bundlePath)
+          this._getFileMeta(token, owner, repo, effectivePullRef, filePath)
         );
         blobSha = meta && meta.sha ? meta.sha : null;
       }
-      const encBuf = await downloadBundleExact(bundlePath, blobSha);
+      const encBuf = await downloadExact(filePath, blobSha);
       if (!encBuf) {
-        throw new Error('云端找不到该对话的加密数据包');
+        throw new Error(`云端找不到加密数据包 (${label})`);
       }
       return encBuf;
+    };
+
+    const downloadAndVerifyEncrypted = async (desc, label, onChunkDone = null) => {
+      let encBuf = await downloadEncryptedDescriptor(desc, label, false, onChunkDone);
+      if (desc.sha256 && sha256Buffer(encBuf) !== desc.sha256) {
+        onLog('warn', `[GitHub] 检测到缓存校验不一致，正在通过 Blob SHA 重新拉取: ${label}`);
+        encBuf = await downloadEncryptedDescriptor(desc, label, true, onChunkDone);
+      }
+      if (desc.sha256 && sha256Buffer(encBuf) !== desc.sha256) {
+        throw new Error(`云端加密数据包校验失败 (${label}: SHA-256 不匹配)`);
+      }
+      return encBuf;
+    };
+
+    // Resolve any CAS blobs referenced by `rawBundleBuf` that are NOT already present on local disk
+    const resolveMissingCasBlobsForBundle = async (rawBundleBuf, convId, title) => {
+      const refs = inspectBundleCasRefs(rawBundleBuf);
+      if (refs.length === 0) return new Map();
+
+      const convBrainDir = path.join(config.dataDir, 'brain', convId);
+      const missingHashes = new Set();
+      let localHits = 0;
+
+      for (const ref of refs) {
+        const safeRel = path.normalize(ref.relPath).replace(/^(\.\.(\/|\\|$))+/, '');
+        const localFile = path.join(convBrainDir, safeRel);
+        if (localFile.startsWith(convBrainDir) && fs.existsSync(localFile)) {
+          try {
+            const st = fs.statSync(localFile);
+            if ((!ref.size || st.size === ref.size) && sha256File(localFile) === ref.sha256) {
+              localHits += 1;
+              continue; // Reuse existing local media file — 0 bytes downloaded!
+            }
+          } catch {}
+        }
+        missingHashes.add(ref.sha256);
+      }
+
+      if (localHits > 0) stats.casReused += localHits;
+      const missingList = [...missingHashes];
+      if (missingList.length === 0) return new Map();
+
+      const casBuffers = new Map();
+      let fetchedCount = 0;
+      await runWithConcurrency(missingList, this.concurrency, async (sha256) => {
+        const meta = remoteBlobsMap[sha256];
+        if (!meta) {
+          throw new Error(`云端清单缺少 CAS 附件元数据 (${sha256.slice(0, 12)})`);
+        }
+        const desc = {
+          path: meta.path || `${blobsDir}/${sha256}.agyenc`,
+          gitSha: meta.gitSha || null,
+          chunks: meta.chunks || null,
+          chunkGitShas: meta.chunkGitShas || null,
+          sha256: meta.encSha256 || null,
+        };
+        const encBlob = await downloadAndVerifyEncrypted(desc, `附件 ${sha256.slice(0, 8)}`);
+        const decBlob = decryptBuffer(encBlob, keys.aesKey);
+        const plainBlob = decompressSelective(decBlob, meta.compression || 'none');
+        if (sha256Buffer(plainBlob) !== sha256) {
+          throw new Error(`CAS 附件解密校验失败 (${sha256.slice(0, 12)})`);
+        }
+        casBuffers.set(sha256, plainBlob);
+        fetchedCount += 1;
+        onProgress({
+          peerId: stats.peerId,
+          peerName: stats.peerName,
+          phase: 'pull',
+          percent: progressPct(0.5 + (fetchedCount / missingList.length) * 0.45),
+          message: `(${completed + 1}/${totalTasks}) 并发拉取新附件 ${fetchedCount}/${missingList.length}: ${title}`,
+        });
+      });
+
+      return casBuffers;
     };
 
     for (const item of plan.toPull) {
@@ -709,27 +924,156 @@ class GitHubCloudSync {
         message: `(${completed + 1}/${totalTasks}) 正在从 GitHub 拉取: ${item.title}`,
       });
       try {
-        let encBuf = await downloadItemEncryptedBuffer(item, false);
+        const id = item.conversationId;
+        const deltas = Array.isArray(item.deltas) ? item.deltas : [];
+        const localItem = localMap.get(id);
+        const baseline = syncState[id];
+        const localMeta = loadConvSyncMeta(config.dataDir, scopeKey, id);
+        const localDbPath = path.join(config.dataDir, 'conversations', `${id}.db`);
 
-        // Auto-recovery if an older manifest (without bundleGitSha) hit a stale mutable-ref cache
-        if (item.bundleSha256 && sha256Buffer(encBuf) !== item.bundleSha256) {
-          onLog('warn', `[GitHub] 检测到缓存校验不一致，正在通过 Blob SHA 重新拉取: ${item.title}`);
-          encBuf = await downloadItemEncryptedBuffer(item, true);
+        // Determine if we can fast-forward pull ONLY the missing deltas!
+        let canFastForwardDelta = false;
+        let pendingDeltas = [];
+        if (
+          item.baseId &&
+          deltas.length > 0 &&
+          localMeta &&
+          localMeta.baseId === item.baseId &&
+          typeof localMeta.deltaSeq === 'number' &&
+          localItem &&
+          baseline &&
+          baseline.syncedLocalHash &&
+          localItem.contentHash === baseline.syncedLocalHash &&
+          fs.existsSync(localDbPath)
+        ) {
+          const nextExpectedSeq = localMeta.deltaSeq + 1;
+          pendingDeltas = deltas.filter((d) => d.seq >= nextExpectedSeq).sort((a, b) => a.seq - b.seq);
+          const isContiguous =
+            pendingDeltas.length > 0 &&
+            pendingDeltas.every((d, idx) => d.seq === nextExpectedSeq + idx);
+          if (isContiguous) {
+            canFastForwardDelta = true;
+          }
         }
 
-        if (item.bundleSha256 && sha256Buffer(encBuf) !== item.bundleSha256) {
-          throw new Error('云端加密数据包校验失败 (SHA-256 不匹配)');
-        }
-        const gzipBuf = decryptBuffer(encBuf, keys.aesKey);
-        const impRes = importConversationBundle(config.dataDir, gzipBuf, {
-          createBackup: true,
-          targetMtimeMs: item.lastModifiedMs || null,
-        });
+        let usedDeltaPull = false;
+        let totalPulledBytes = 0;
+        let totalRepaired = 0;
+        let lastSummaryWarning = null;
 
-        // Immediately record exact post-import local hash in syncState so it NEVER re-pulls!
-        const freshLocal = scanSingleConversation(config.dataDir, item.conversationId, scanOpts);
-        syncState[item.conversationId] = {
-          syncedBundleSha256: item.bundleSha256 || sha256Buffer(encBuf),
+        if (canFastForwardDelta) {
+          try {
+            // Download all missing deltas in parallel, then apply sequentially in strict seq order
+            const encDeltas = await runWithConcurrency(pendingDeltas, this.concurrency, async (d) => {
+              const enc = await downloadAndVerifyEncrypted(
+                {
+                  path: d.path,
+                  gitSha: d.gitSha || null,
+                  chunks: d.chunks || null,
+                  chunkGitShas: d.chunkGitShas || null,
+                  sha256: d.sha256 || null,
+                },
+                `${item.title} 增量#${d.seq}`
+              );
+              totalPulledBytes += enc.length;
+              return { d, enc };
+            });
+
+            for (let di = 0; di < encDeltas.length; di++) {
+              const { enc } = encDeltas[di];
+              const rawDelta = decryptBuffer(enc, keys.aesKey);
+              const casBuffers = await resolveMissingCasBlobsForBundle(rawDelta, id, item.title);
+              const impRes = importConversationBundle(config.dataDir, rawDelta, {
+                createBackup: di === 0,
+                targetMtimeMs: item.lastModifiedMs || null,
+                casBuffers,
+              });
+              totalRepaired += impRes.repairedDbFields || 0;
+              if (impRes.summaryWarning) lastSummaryWarning = impRes.summaryWarning;
+            }
+            usedDeltaPull = true;
+            stats.pulledDeltas += 1;
+          } catch (deltaErr) {
+            if (deltaErr && deltaErr.isDeltaMismatch) {
+              onLog(
+                'warn',
+                `[GitHub] 增量快进条件不匹配 (${item.title}: ${deltaErr.message})，自动回退为完整基线拉取`
+              );
+              usedDeltaPull = false;
+              totalPulledBytes = 0;
+            } else {
+              throw deltaErr;
+            }
+          }
+        }
+
+        if (!usedDeltaPull) {
+          // Full Pull: download Base Snapshot (parallel chunks) + all Deltas (parallel), then apply in order
+          const baseDesc = {
+            path: item.bundlePath || `${bundlesDir}/${id}.agyenc`,
+            gitSha: item.bundleGitSha || null,
+            chunks: item.bundleChunks || null,
+            chunkGitShas: item.bundleChunkGitShas || null,
+            sha256: item.baseBundleSha256 || (deltas.length === 0 ? item.bundleSha256 : null),
+          };
+
+          const baseEnc = await downloadAndVerifyEncrypted(baseDesc, item.title, (done, tot) => {
+            onProgress({
+              peerId: stats.peerId,
+              peerName: stats.peerName,
+              phase: 'pull',
+              percent: progressPct((done / tot) * 0.5),
+              message: `(${completed + 1}/${totalTasks}) 并发拉取分片 ${done}/${tot}: ${item.title}`,
+            });
+          });
+          totalPulledBytes += baseEnc.length;
+
+          const baseRaw = decryptBuffer(baseEnc, keys.aesKey);
+          const baseCasBuffers = await resolveMissingCasBlobsForBundle(baseRaw, id, item.title);
+          const baseImpRes = importConversationBundle(config.dataDir, baseRaw, {
+            createBackup: true,
+            targetMtimeMs: item.lastModifiedMs || null,
+            casBuffers: baseCasBuffers,
+          });
+          totalRepaired += baseImpRes.repairedDbFields || 0;
+          if (baseImpRes.summaryWarning) lastSummaryWarning = baseImpRes.summaryWarning;
+
+          if (deltas.length > 0) {
+            const orderedDeltas = [...deltas].sort((a, b) => a.seq - b.seq);
+            const encDeltas = await runWithConcurrency(orderedDeltas, this.concurrency, async (d) => {
+              const enc = await downloadAndVerifyEncrypted(
+                {
+                  path: d.path,
+                  gitSha: d.gitSha || null,
+                  chunks: d.chunks || null,
+                  chunkGitShas: d.chunkGitShas || null,
+                  sha256: d.sha256 || null,
+                },
+                `${item.title} 增量#${d.seq}`
+              );
+              totalPulledBytes += enc.length;
+              return { d, enc };
+            });
+
+            for (const { enc } of encDeltas) {
+              const rawDelta = decryptBuffer(enc, keys.aesKey);
+              const casBuffers = await resolveMissingCasBlobsForBundle(rawDelta, id, item.title);
+              const dImpRes = importConversationBundle(config.dataDir, rawDelta, {
+                createBackup: false,
+                targetMtimeMs: item.lastModifiedMs || null,
+                casBuffers,
+              });
+              totalRepaired += dImpRes.repairedDbFields || 0;
+              if (dImpRes.summaryWarning) lastSummaryWarning = dImpRes.summaryWarning;
+            }
+          }
+        }
+
+        // Persist post-import local hash + post-rewrite SQLite row digests & brain hashes!
+        const freshLocal = scanSingleConversation(config.dataDir, id, scanOpts);
+        const latestSeq = deltas.length > 0 ? deltas[deltas.length - 1].seq : 0;
+        syncState[id] = {
+          syncedBundleSha256: item.bundleSha256 || '',
           syncedLocalHash: freshLocal ? freshLocal.contentHash : '',
           syncedRemoteTs: item.lastModifiedMs || 0,
           syncedAt: Date.now(),
@@ -737,11 +1081,28 @@ class GitHubCloudSync {
         saveSyncState(config.dataDir, scopeKey, syncState);
         stateDirty = false;
 
+        if (item.baseId) {
+          const postDbRowState = fs.existsSync(localDbPath) ? computeDbRowState(localDbPath) : null;
+          const postBrainHashes = computeBrainFileHashes(config.dataDir, id, scanOpts);
+          saveConvSyncMeta(config.dataDir, scopeKey, id, {
+            baseId: item.baseId,
+            deltaSeq: latestSeq,
+            dbRowState: postDbRowState,
+            brainFileHashes: postBrainHashes,
+          });
+        } else {
+          deleteConvSyncMeta(config.dataDir, id);
+        }
+
         stats.pulled += 1;
-        const healNote = impRes.repairedDbFields > 0 ? `（已自动无损修复 ${impRes.repairedDbFields} 处旧版 Protobuf 损坏）` : '';
-        onLog('success', `[GitHub] ← 拉取并合并成功: ${item.title}${healNote}`);
-        if (impRes.summaryWarning) {
-          onLog('warn', `[GitHub] ⚠️ 摘要库写入受锁 (${item.title}): ${impRes.summaryWarning}，建议重启 Antigravity 后再次同步以刷新列表`);
+        const modeTag = usedDeltaPull ? `⚡ 增量拉取 ${pendingDeltas.length} 步` : '拉取并合并';
+        const healNote = totalRepaired > 0 ? `（已自动无损修复 ${totalRepaired} 处旧版 Protobuf 损坏）` : '';
+        onLog('success', `[GitHub] ← ${modeTag}成功: ${item.title} (${formatSizeShort(totalPulledBytes)})${healNote}`);
+        if (lastSummaryWarning) {
+          onLog(
+            'warn',
+            `[GitHub] ⚠️ 摘要库写入受锁 (${item.title}): ${lastSummaryWarning}，建议重启 Antigravity 后再次同步以刷新列表`
+          );
         }
       } catch (err) {
         stats.errors.push(`拉取 ${item.title} 失败: ${err.message}`);
@@ -750,32 +1111,221 @@ class GitHubCloudSync {
       completed += 1;
     }
 
-    // ==================== 3. Prepare remote mutations (push + delete_remote) ====================
-    const updatedCloudMap = { ...remote.data.conversations };
-    const updatedTombstones = { ...(remote.data.tombstones || {}) };
+    // ==================== 3. Prepare remote mutations (Git Data API atomic batching + fallback) ====================
+    const needRemoteMutations = plan.toPush.length > 0 || plan.toDeleteRemote.length > 0;
+    let currentHeadCommitSha = remote.headCommitSha || null;
+    let currentBaseTreeSha = null;
+    let useGitDataApi = false;
+
+    if (needRemoteMutations && currentHeadCommitSha) {
+      currentBaseTreeSha = await this._getCommitTreeSha(token, owner, repo, currentHeadCommitSha);
+      if (currentBaseTreeSha) {
+        useGitDataApi = true;
+      }
+    }
+
+    // Discover existing remote files in vaultDir (1 single recursive tree API call in Git Data API mode!)
+    let existingPathsMap = new Map();
+    if (needRemoteMutations) {
+      if (useGitDataApi) {
+        const treeMap = await this._getGitTreePathsMap(token, owner, repo, currentBaseTreeSha, vaultDir);
+        if (treeMap) {
+          existingPathsMap = treeMap;
+        } else {
+          const bMap = await this._listDirectoryShaMap(token, owner, repo, branch, bundlesDir);
+          const casMap = await this._listDirectoryShaMap(token, owner, repo, branch, blobsDir);
+          existingPathsMap = new Map([...bMap.entries(), ...casMap.entries()]);
+        }
+      } else {
+        const bMap = await this._listDirectoryShaMap(token, owner, repo, branch, bundlesDir);
+        const casMap = await this._listDirectoryShaMap(token, owner, repo, branch, blobsDir);
+        existingPathsMap = new Map([...bMap.entries(), ...casMap.entries()]);
+      }
+    }
+
+    let updatedCloudMap = { ...remote.data.conversations };
+    let updatedTombstones = { ...(remote.data.tombstones || {}) };
+    let updatedBlobs = { ...(remote.data.blobs || {}) };
     const pushedInThisRun = new Set();
     const deletedInThisRun = new Set();
+    const addedBlobsInThisRun = new Map(); // sha256 -> blobMeta
+
+    // Pending atomic commit staging queues (flushed together at each checkpoint!)
+    const pendingTreeAdditions = new Map(); // fullPath -> gitBlobSha
+    const pendingTreeDeletions = new Set(); // fullPath
+    const pendingLocalCommits = []; // { id, syncStateEntry, convSyncMeta, deleted }
+
     let currentManifestSha = remote.sha;
     let manifestDirty = false;
+    let pendingUploadedBytes = 0;
 
-    const commitManifestCheckpoint = async (isFinal = false) => {
-      if (!manifestDirty) return;
+    // Upload a single buffer into a scoped staging map (so failed conversations NEVER pollute pendingTreeAdditions!)
+    const uploadSingleObject = async (filePath, buf, commitMsg, stageAdditions = pendingTreeAdditions, stageDeletions = pendingTreeDeletions) => {
+      if (useGitDataApi) {
+        const blobSha = await this._withRetry(() => this._createGitBlob(token, owner, repo, buf));
+        stageAdditions.set(filePath, blobSha);
+        stageDeletions.delete(filePath);
+        return blobSha;
+      }
+      const existingSha = existingPathsMap.get(filePath) || null;
+      const newSha = await this._withRetry(() =>
+        this._putFileBuffer(token, owner, repo, branch, filePath, buf, commitMsg, existingSha)
+      );
+      if (newSha) existingPathsMap.set(filePath, newSha);
+      return newSha;
+    };
+
+    // Upload an encrypted buffer (auto-chunking > 4 MB with parallel workers!)
+    const uploadEncryptedPayload = async (
+      basePrefixPath,
+      encBuf,
+      label,
+      onChunkDone = null,
+      stageAdditions = pendingTreeAdditions,
+      stageDeletions = pendingTreeDeletions
+    ) => {
+      if (encBuf.length <= this.chunkBytes) {
+        const singlePath = `${basePrefixPath}.agyenc`;
+        const gitSha = await uploadSingleObject(
+          singlePath,
+          encBuf,
+          `sync: upload ${label} from ${config.deviceName || 'device'}`,
+          stageAdditions,
+          stageDeletions
+        );
+        return {
+          path: singlePath,
+          gitSha,
+          chunks: null,
+          chunkGitShas: null,
+          keepPaths: [singlePath],
+        };
+      }
+
+      const totalChunks = Math.ceil(encBuf.length / this.chunkBytes);
+      const chunkDefs = [];
+      for (let i = 0; i < totalChunks; i++) {
+        const start = i * this.chunkBytes;
+        const end = Math.min(start + this.chunkBytes, encBuf.length);
+        const partIdx = String(i).padStart(3, '0');
+        chunkDefs.push({
+          idx: i,
+          path: `${basePrefixPath}.part${partIdx}.agyenc`,
+          buf: encBuf.subarray(start, end),
+        });
+      }
+
+      let doneCount = 0;
+      const chunkShas = await runWithConcurrency(
+        chunkDefs,
+        useGitDataApi ? this.concurrency : 1,
+        async (chunk) => {
+          const sha = await uploadSingleObject(
+            chunk.path,
+            chunk.buf,
+            `sync: upload ${label} part ${chunk.idx + 1}/${totalChunks} from ${config.deviceName || 'device'}`,
+            stageAdditions,
+            stageDeletions
+          );
+          doneCount += 1;
+          if (onChunkDone) onChunkDone(doneCount, totalChunks);
+          return sha;
+        }
+      );
+
+      const chunkPaths = chunkDefs.map((c) => c.path);
+      return {
+        path: null,
+        gitSha: null,
+        chunks: chunkPaths,
+        chunkGitShas: chunkShas,
+        keepPaths: chunkPaths,
+      };
+    };
+
+    // Queue deletion of obsolete bundle/delta files for a conversation
+    const queueObsoleteConvFilesDeletion = async (
+      convId,
+      keepPathsSet,
+      reasonLabel,
+      stageAdditions = pendingTreeAdditions,
+      stageDeletions = pendingTreeDeletions
+    ) => {
+      const prefix = `${bundlesDir}/${convId}.`;
+      for (const [fullPath, sha] of [...existingPathsMap.entries()]) {
+        if (!fullPath.startsWith(prefix)) continue;
+        if (keepPathsSet && keepPathsSet.has(fullPath)) continue;
+        if (useGitDataApi) {
+          stageAdditions.delete(fullPath);
+          stageDeletions.add(fullPath);
+        } else {
+          try {
+            await this._withRetry(() =>
+              this._deleteFile(
+                token,
+                owner,
+                repo,
+                branch,
+                fullPath,
+                `sync: ${reasonLabel} ${path.posix.basename(fullPath)} from ${config.deviceName || 'device'}`,
+                sha
+              )
+            );
+            existingPathsMap.delete(fullPath);
+          } catch (err) {
+            onLog('warn', `[GitHub] 清理旧文件 ${path.posix.basename(fullPath)} 时出错: ${err.message}`);
+          }
+        }
+      }
+    };
+
+    // Compute unreferenced CAS blobs against a merged conversations map (safe GC!)
+    const collectReferencedCasHashes = (convMap) => {
+      const referenced = new Set();
+      for (const entry of Object.values(convMap)) {
+        if (entry && Array.isArray(entry.casBlobRefs)) {
+          for (const h of entry.casBlobRefs) referenced.add(h);
+        }
+      }
+      return referenced;
+    };
+
+    const flushPendingLocalState = () => {
+      for (const rec of pendingLocalCommits) {
+        if (rec.deleted) {
+          delete syncState[rec.id];
+          deleteConvSyncMeta(config.dataDir, rec.id);
+        } else {
+          if (rec.syncStateEntry) syncState[rec.id] = rec.syncStateEntry;
+          if (rec.convSyncMeta) saveConvSyncMeta(config.dataDir, scopeKey, rec.id, rec.convSyncMeta);
+        }
+      }
+      pendingLocalCommits.length = 0;
+      saveSyncState(config.dataDir, scopeKey, syncState);
+      stateDirty = false;
+    };
+
+    const commitCheckpoint = async (isFinal = false) => {
+      if (!manifestDirty && pendingTreeAdditions.size === 0 && pendingTreeDeletions.size === 0) return;
       if (isFinal) {
         onProgress({
           peerId: stats.peerId,
           peerName: stats.peerName,
           phase: 'manifest',
           percent: 95,
-          message: '正在更新云端加密索引清单...',
+          message: '正在原子提交云端索引与变更...',
         });
       }
 
-      const writeManifest = async (baseMap, baseTombstones, baseSha) => {
+      const buildMergedManifestState = (baseMap, baseTombstones, baseBlobs) => {
         const merged = { ...baseMap };
         const mergedTombs = { ...(baseTombstones || {}) };
+        const mergedBlobs = { ...(baseBlobs || {}) };
         const now = Date.now();
 
-        // Apply pushes from this run
+        for (const [h, bmeta] of addedBlobsInThisRun.entries()) {
+          mergedBlobs[h] = bmeta;
+        }
         for (const id of pushedInThisRun) {
           const entry = updatedCloudMap[id];
           if (entry) {
@@ -783,29 +1333,163 @@ class GitHubCloudSync {
             delete mergedTombs[id];
           }
         }
-
-        // Apply remote deletions from this run
         for (const id of deletedInThisRun) {
           delete merged[id];
           if (updatedTombstones[id]) {
             mergedTombs[id] = updatedTombstones[id];
           }
         }
-
-        // Prune tombstones older than retention period
         for (const [tid, tinfo] of Object.entries(mergedTombs)) {
           if (tinfo && tinfo.deletedAt && now - tinfo.deletedAt > TOMBSTONE_RETENTION_MS) {
             delete mergedTombs[tid];
           }
         }
 
+        // Safe CAS orphan garbage collection: ONLY delete blobs with refcount === 0 in the FINAL merged map
+        const referenced = collectReferencedCasHashes(merged);
+        const orphanBlobPaths = [];
+        for (const [h, bmeta] of Object.entries(mergedBlobs)) {
+          if (!referenced.has(h)) {
+            delete mergedBlobs[h];
+            if (bmeta && bmeta.path) orphanBlobPaths.push(bmeta.path);
+            if (bmeta && Array.isArray(bmeta.chunks)) orphanBlobPaths.push(...bmeta.chunks);
+          }
+        }
+
         const manifestObj = {
-          version: 1,
+          version: 2,
           updatedAt: now,
           updatedByDevice: config.deviceName || 'device',
           conversations: merged,
           tombstones: mergedTombs,
+          blobs: mergedBlobs,
         };
+        return { manifestObj, orphanBlobPaths, merged, mergedTombs, mergedBlobs };
+      };
+
+      if (useGitDataApi) {
+        const runAtomicCommit = async (baseMap, baseTombstones, baseBlobs, parentSha, baseTreeSha, liveTreePaths) => {
+          const { manifestObj, orphanBlobPaths, merged, mergedTombs, mergedBlobs } = buildMergedManifestState(
+            baseMap,
+            baseTombstones,
+            baseBlobs
+          );
+          const encManifest = encryptBuffer(Buffer.from(JSON.stringify(manifestObj), 'utf8'), keys.aesKey);
+          const manifestBlobSha = await this._withRetry(() =>
+            this._createGitBlob(token, owner, repo, encManifest)
+          );
+
+          const commitAdditions = new Map(pendingTreeAdditions);
+          commitAdditions.set(manifestPath, manifestBlobSha);
+
+          // Only emit sha: null deletions for paths that actually exist in `baseTreeSha` (prevents GitHub 422 errors!)
+          const commitDeletions = new Set();
+          for (const dp of pendingTreeDeletions) {
+            if (!commitAdditions.has(dp) && (!liveTreePaths || liveTreePaths.has(dp))) {
+              commitDeletions.add(dp);
+            }
+          }
+          for (const op of orphanBlobPaths) {
+            if (!commitAdditions.has(op) && (!liveTreePaths || liveTreePaths.has(op))) {
+              commitDeletions.add(op);
+            }
+          }
+
+          const commitRes = await this._commitGitTreeAtomic(
+            token,
+            owner,
+            repo,
+            branch,
+            parentSha,
+            baseTreeSha,
+            commitAdditions,
+            commitDeletions,
+            `sync: update ${Object.keys(merged).length} chats (${stats.pushed}↑ ${stats.deletedRemote}🗑) from ${config.deviceName || 'device'}`
+          );
+
+          for (const dp of commitDeletions) existingPathsMap.delete(dp);
+          for (const [ap, asha] of commitAdditions.entries()) existingPathsMap.set(ap, asha);
+          return {
+            commitSha: commitRes.commitSha,
+            treeSha: commitRes.treeSha,
+            manifestSha: manifestBlobSha,
+            merged,
+            mergedTombs,
+            mergedBlobs,
+          };
+        };
+
+        try {
+          const res = await runAtomicCommit(
+            remote.data.conversations,
+            remote.data.tombstones,
+            remote.data.blobs,
+            currentHeadCommitSha,
+            currentBaseTreeSha,
+            existingPathsMap
+          );
+          currentHeadCommitSha = res.commitSha;
+          currentBaseTreeSha = res.treeSha;
+          currentManifestSha = res.manifestSha;
+          remote.data.conversations = res.merged;
+          remote.data.tombstones = res.mergedTombs;
+          remote.data.blobs = res.mergedBlobs;
+          updatedCloudMap = { ...res.merged };
+          updatedTombstones = { ...res.mergedTombs };
+          updatedBlobs = { ...res.mergedBlobs };
+        } catch (err) {
+          if (err.status === 409 || err.status === 422) {
+            onLog('warn', '[GitHub] 检测到云端分支并发更新，正在自动合并树并重试提交（无需重传数据块）...');
+            const latest = await this.fetchCloudManifest(config);
+            const latestHead = latest.headCommitSha || (await this._getBranchHeadSha(token, owner, repo, branch));
+            const latestTree = await this._getCommitTreeSha(token, owner, repo, latestHead);
+            let latestTreePaths = await this._getGitTreePathsMap(token, owner, repo, latestTree, vaultDir);
+            if (!latestTreePaths) {
+              const bMap = await this._listDirectoryShaMap(token, owner, repo, branch, bundlesDir);
+              const casMap = await this._listDirectoryShaMap(token, owner, repo, branch, blobsDir);
+              latestTreePaths = new Map([...bMap.entries(), ...casMap.entries()]);
+            }
+            existingPathsMap = latestTreePaths;
+            const res = await runAtomicCommit(
+              latest.data.conversations,
+              latest.data.tombstones,
+              latest.data.blobs,
+              latestHead,
+              latestTree,
+              latestTreePaths
+            );
+            currentHeadCommitSha = res.commitSha;
+            currentBaseTreeSha = res.treeSha;
+            currentManifestSha = res.manifestSha;
+            remote.data.conversations = res.merged;
+            remote.data.tombstones = res.mergedTombs;
+            remote.data.blobs = res.mergedBlobs;
+            updatedCloudMap = { ...res.merged };
+            updatedTombstones = { ...res.mergedTombs };
+            updatedBlobs = { ...res.mergedBlobs };
+          } else {
+            throw err;
+          }
+        }
+
+        pendingTreeAdditions.clear();
+        pendingTreeDeletions.clear();
+        pushedInThisRun.clear();
+        deletedInThisRun.clear();
+        addedBlobsInThisRun.clear();
+        pendingUploadedBytes = 0;
+        manifestDirty = false;
+        flushPendingLocalState();
+        return;
+      }
+
+      // Legacy `/contents/` fallback commit path (e.g. brand-new empty repo or limited mock API)
+      const writeManifestContents = async (baseMap, baseTombstones, baseBlobs, baseSha) => {
+        const { manifestObj, orphanBlobPaths, merged, mergedTombs, mergedBlobs } = buildMergedManifestState(
+          baseMap,
+          baseTombstones,
+          baseBlobs
+        );
         const encManifest = encryptBuffer(Buffer.from(JSON.stringify(manifestObj), 'utf8'), keys.aesKey);
         const newSha = await this._withRetry(() =>
           this._putFileBuffer(
@@ -819,56 +1503,61 @@ class GitHubCloudSync {
             baseSha
           )
         );
-        return { newSha, count: Object.keys(merged).length };
+        for (const op of orphanBlobPaths) {
+          const oSha = existingPathsMap.get(op) || null;
+          if (!oSha) continue;
+          try {
+            await this._withRetry(() =>
+              this._deleteFile(token, owner, repo, branch, op, `sync: gc orphan blob from ${config.deviceName || 'device'}`, oSha)
+            );
+            existingPathsMap.delete(op);
+          } catch {}
+        }
+        return { newSha, merged, mergedTombs, mergedBlobs };
       };
 
       try {
-        const res = await writeManifest(remote.data.conversations, remote.data.tombstones, currentManifestSha);
+        const res = await writeManifestContents(
+          remote.data.conversations,
+          remote.data.tombstones,
+          remote.data.blobs,
+          currentManifestSha
+        );
         currentManifestSha = res.newSha;
-        manifestDirty = false;
+        remote.data.conversations = res.merged;
+        remote.data.tombstones = res.mergedTombs;
+        remote.data.blobs = res.mergedBlobs;
+        updatedCloudMap = { ...res.merged };
+        updatedTombstones = { ...res.mergedTombs };
+        updatedBlobs = { ...res.mergedBlobs };
       } catch (err) {
         if (err.status === 409) {
           onLog('warn', '[GitHub] 检测到云端清单并发更新，正在自动合并重试...');
           const latest = await this.fetchCloudManifest(config);
-          const res = await writeManifest(latest.data.conversations, latest.data.tombstones, latest.sha);
+          const res = await writeManifestContents(
+            latest.data.conversations,
+            latest.data.tombstones,
+            latest.data.blobs,
+            latest.sha
+          );
           currentManifestSha = res.newSha;
-          manifestDirty = false;
+          remote.data.conversations = res.merged;
+          remote.data.tombstones = res.mergedTombs;
+          remote.data.blobs = res.mergedBlobs;
+          updatedCloudMap = { ...res.merged };
+          updatedTombstones = { ...res.mergedTombs };
+          updatedBlobs = { ...res.mergedBlobs };
         } else {
           throw err;
         }
       }
-    };
 
-    const needBundleShaMap = plan.toPush.length > 0 || plan.toDeleteRemote.length > 0;
-    const bundleShaMap = needBundleShaMap
-      ? await this._listDirectoryShaMap(token, owner, repo, branch, bundlesDir)
-      : new Map();
-
-    // Helper: delete obsolete/orphan files for a conversation in bundlesDir
-    const cleanupBundleFiles = async (convId, keepFileNamesSet, reasonLabel) => {
-      const prefixPart = `${convId}.part`;
-      const singleName = `${convId}.agyenc`;
-      for (const [fileName, sha] of [...bundleShaMap.entries()]) {
-        const belongsToConv = fileName === singleName || (fileName.startsWith(prefixPart) && fileName.endsWith('.agyenc'));
-        if (!belongsToConv) continue;
-        if (keepFileNamesSet && keepFileNamesSet.has(fileName)) continue;
-        try {
-          await this._withRetry(() =>
-            this._deleteFile(
-              token,
-              owner,
-              repo,
-              branch,
-              `${bundlesDir}/${fileName}`,
-              `sync: ${reasonLabel} ${fileName} from ${config.deviceName || 'device'}`,
-              sha
-            )
-          );
-          bundleShaMap.delete(fileName);
-        } catch (err) {
-          onLog('warn', `[GitHub] 清理旧分片 ${fileName} 时出错（不影响数据）: ${err.message}`);
-        }
-      }
+      pushedInThisRun.clear();
+      deletedInThisRun.clear();
+      addedBlobsInThisRun.clear();
+      pendingUploadedBytes = 0;
+      manifestDirty = false;
+      flushPendingLocalState();
     };
 
     // ==================== 4. Delete from GitHub Cloud conversations deleted locally ====================
@@ -881,7 +1570,7 @@ class GitHubCloudSync {
         message: `(${completed + 1}/${totalTasks}) 正在同步删除云端对话: ${item.title}`,
       });
       try {
-        await cleanupBundleFiles(item.conversationId, null, 'delete bundle');
+        await queueObsoleteConvFilesDeletion(item.conversationId, null, 'delete bundle');
         delete updatedCloudMap[item.conversationId];
         updatedTombstones[item.conversationId] = {
           deletedAt: Date.now(),
@@ -891,13 +1580,12 @@ class GitHubCloudSync {
           previousStepCount: item.stepCount || 0,
         };
         deletedInThisRun.add(item.conversationId);
-        delete syncState[item.conversationId];
-        saveSyncState(config.dataDir, scopeKey, syncState);
-        stateDirty = false;
+        pushedInThisRun.delete(item.conversationId);
+        pendingLocalCommits.push({ id: item.conversationId, deleted: true });
 
         manifestDirty = true;
         stats.deletedRemote += 1;
-        onLog('info', `[GitHub] 🗑️ 已从云端同步删除: ${item.title}`);
+        onLog('info', `[GitHub] 🗑️ 已标记从云端同步删除: ${item.title}`);
       } catch (err) {
         stats.errors.push(`删除云端 ${item.title} 失败: ${err.message}`);
         onLog('error', `[GitHub] 删除云端 ${item.title} 失败: ${err.message}`);
@@ -905,7 +1593,7 @@ class GitHubCloudSync {
       completed += 1;
     }
 
-    // ==================== 5. Push missing or newer conversations to GitHub Cloud ====================
+    // ==================== 5. Push missing or newer conversations (CAS dedup + SQLite delta + parallel upload) ====================
     let pushesSinceCheckpoint = 0;
     for (const item of plan.toPush) {
       onProgress({
@@ -913,126 +1601,298 @@ class GitHubCloudSync {
         peerName: stats.peerName,
         phase: 'push',
         percent: progressPct(),
-        message: `(${completed + 1}/${totalTasks}) 正在加密上传到 GitHub: ${item.title}`,
+        message: `(${completed + 1}/${totalTasks}) 正在分析并加密上传: ${item.title}`,
       });
       try {
-        const gzipBuf = exportConversationBundle(config.dataDir, item.conversationId, scanOpts);
-        const encBuf = encryptBuffer(gzipBuf, keys.aesKey);
+        const id = item.conversationId;
+        const remoteEntry = updatedCloudMap[id] || null;
+        const localMeta = loadConvSyncMeta(config.dataDir, scopeKey, id);
+
+        // Decide whether SQLite row-level Delta Push is strictly eligible
+        const existingDeltas = remoteEntry && Array.isArray(remoteEntry.deltas) ? remoteEntry.deltas : [];
+        const remoteSeq = existingDeltas.length > 0 ? existingDeltas[existingDeltas.length - 1].seq : 0;
+        const cumulativeDeltaBytes = existingDeltas.reduce((acc, d) => acc + (d.size || 0), 0);
+
+        const canTryDelta = Boolean(
+          remoteEntry &&
+            remoteEntry.baseId &&
+            remoteEntry.bundleFormat === 2 &&
+            localMeta &&
+            localMeta.baseId === remoteEntry.baseId &&
+            localMeta.deltaSeq === remoteSeq &&
+            localMeta.dbRowState &&
+            existingDeltas.length < this.maxDeltasPerBase &&
+            cumulativeDeltaBytes < MAX_CUMULATIVE_DELTA_BYTES
+        );
+
+        const exportRes = exportConversationBundleV2(config.dataDir, id, {
+          ...scanOpts,
+          useCas: true,
+          ...(this.casMinBytes !== undefined ? { casMinBytes: this.casMinBytes } : {}),
+          tryDelta: canTryDelta,
+          baseConvMeta: canTryDelta ? localMeta : null,
+        });
+
+        // Stage per-conversation uploads separately so a mid-upload failure never leaves partial blobs in pendingTreeAdditions
+        const itemAdditions = new Map();
+        const itemDeletions = new Set();
+        const itemNewBlobs = new Map();
+        let itemUploadedBytes = 0;
+
+        // 5a. Deduplicate & upload missing CAS blobs (> 64 KB) in parallel!
+        const missingCas = [];
+        for (const cand of exportRes.casCandidates) {
+          const existingBlobMeta = updatedBlobs[cand.sha256];
+          const isPathAvailable = (p) => existingPathsMap.has(p) || pendingTreeAdditions.has(p);
+          const blobPresentInTree =
+            existingBlobMeta &&
+            ((existingBlobMeta.path && isPathAvailable(existingBlobMeta.path)) ||
+              (Array.isArray(existingBlobMeta.chunks) &&
+                existingBlobMeta.chunks.length > 0 &&
+                existingBlobMeta.chunks.every((p) => isPathAvailable(p))));
+          if (blobPresentInTree) {
+            stats.casReused += 1;
+            continue;
+          }
+          missingCas.push(cand);
+        }
+
+        if (missingCas.length > 0) {
+          let casDone = 0;
+          await runWithConcurrency(
+            missingCas,
+            useGitDataApi ? this.concurrency : 1,
+            async (cand) => {
+              const rawBuf = fs.readFileSync(cand.fullPath);
+              const { buffer: compBuf, compression } = compressSelective(rawBuf, cand.relPath);
+              const encBlob = encryptBuffer(compBuf, keys.aesKey);
+              const encSha256 = sha256Buffer(encBlob);
+
+              const upRes = await uploadEncryptedPayload(
+                `${blobsDir}/${cand.sha256}`,
+                encBlob,
+                `cas ${cand.sha256.slice(0, 8)}`,
+                null,
+                itemAdditions,
+                itemDeletions
+              );
+              const blobMeta = {
+                size: cand.size,
+                compression,
+                encSha256,
+                encSize: encBlob.length,
+                path: upRes.path,
+                gitSha: upRes.gitSha,
+                chunks: upRes.chunks,
+                chunkGitShas: upRes.chunkGitShas,
+              };
+              itemNewBlobs.set(cand.sha256, blobMeta);
+              itemUploadedBytes += encBlob.length;
+              casDone += 1;
+              onProgress({
+                peerId: stats.peerId,
+                peerName: stats.peerName,
+                phase: 'push',
+                percent: progressPct((casDone / missingCas.length) * 0.4),
+                message: `(${completed + 1}/${totalTasks}) 并发上传新附件 ${casDone}/${missingCas.length}: ${item.title}`,
+              });
+            }
+          );
+        }
+
+        // 5b. Encrypt & upload the conversation payload (either tiny Delta or v2 Full Base)
+        const encBuf = encryptBuffer(exportRes.bundleBuf, keys.aesKey);
         if (encBuf.length > MAX_SINGLE_CONVERSATION_BYTES) {
           throw new Error(
             `加密包体积过大 (${(encBuf.length / 1024 / 1024).toFixed(1)} MB)，超过单对话上限 (300 MB)`
           );
         }
+        const encSha256 = sha256Buffer(encBuf);
 
-        let bundlePath = null;
-        let bundleGitSha = null;
-        let bundleChunks = null;
-        let bundleChunkGitShas = null;
-        const keepNames = new Set();
+        let newCloudEntry;
+        let newConvMeta;
 
-        if (encBuf.length <= this.chunkBytes) {
-          const fileName = `${item.conversationId}.agyenc`;
-          bundlePath = `${bundlesDir}/${fileName}`;
-          keepNames.add(fileName);
-          const existingSha = bundleShaMap.get(fileName) || null;
-
-          const newSha = await this._withRetry(() =>
-            this._putFileBuffer(
-              token,
-              owner,
-              repo,
-              branch,
-              bundlePath,
-              encBuf,
-              `sync: update encrypted bundle ${item.conversationId.slice(0, 8)} from ${config.deviceName || 'device'}`,
-              existingSha
-            )
+        if (exportRes.kind === 'delta' && canTryDelta) {
+          const nextSeq = remoteSeq + 1;
+          const seqStr = String(nextSeq).padStart(3, '0');
+          const baseTag = remoteEntry.baseId.slice(0, 8);
+          const upRes = await uploadEncryptedPayload(
+            `${bundlesDir}/${id}.delta.${baseTag}.${seqStr}`,
+            encBuf,
+            `delta ${id.slice(0, 8)} #${nextSeq}`,
+            (done, tot) => {
+              onProgress({
+                peerId: stats.peerId,
+                peerName: stats.peerName,
+                phase: 'push',
+                percent: progressPct(0.4 + (done / tot) * 0.55),
+                message: `(${completed + 1}/${totalTasks}) 上传增量分片 ${done}/${tot}: ${item.title}`,
+              });
+            },
+            itemAdditions,
+            itemDeletions
           );
-          if (newSha) {
-            bundleShaMap.set(fileName, newSha);
-            bundleGitSha = newSha;
-          }
+          itemUploadedBytes += encBuf.length;
+
+          const newDeltaEntry = {
+            seq: nextSeq,
+            path: upRes.path,
+            gitSha: upRes.gitSha,
+            chunks: upRes.chunks,
+            chunkGitShas: upRes.chunkGitShas,
+            sha256: encSha256,
+            size: encBuf.length,
+            changedRows: exportRes.changedRowCount,
+            deletedRows: exportRes.deletedRowCount,
+            uploadedAt: Date.now(),
+          };
+          const newDeltas = [...existingDeltas, newDeltaEntry];
+          const headSha = computeHeadVersionSha256(remoteEntry.baseId, remoteEntry.baseBundleSha256, newDeltas);
+
+          // Union CAS refs across base + all deltas so fresh machines pulling base+deltas never hit GC'd blobs!
+          const unionCasRefs = new Set([
+            ...(Array.isArray(remoteEntry.casBlobRefs) ? remoteEntry.casBlobRefs : []),
+            ...exportRes.allCasBlobRefs,
+          ]);
+
+          newCloudEntry = {
+            ...remoteEntry,
+            ...item,
+            bundleFormat: 2,
+            baseId: remoteEntry.baseId,
+            bundlePath: remoteEntry.bundlePath,
+            bundleGitSha: remoteEntry.bundleGitSha,
+            bundleChunks: remoteEntry.bundleChunks,
+            bundleChunkGitShas: remoteEntry.bundleChunkGitShas,
+            baseBundleSha256: remoteEntry.baseBundleSha256,
+            deltas: newDeltas,
+            casBlobRefs: [...unionCasRefs],
+            bundleSha256: headSha,
+            bundleSize: (remoteEntry.bundleSize || 0) + encBuf.length,
+            uploadedBy: config.deviceName || 'device',
+            uploadedAt: Date.now(),
+          };
+
+          newConvMeta = {
+            baseId: remoteEntry.baseId,
+            deltaSeq: nextSeq,
+            dbRowState: exportRes.dbRowState,
+            brainFileHashes: exportRes.brainFileHashes,
+          };
+
+          stats.pushedDeltas += 1;
+          const casNote = missingCas.length > 0 ? ` + ${missingCas.length} 个新附件` : '';
+          onLog(
+            'success',
+            `[GitHub] ⚡ 增量上传成功: ${item.title} (${formatSizeShort(encBuf.length)}, ${exportRes.changedRowCount} 行变更${casNote})`
+          );
         } else {
-          const totalChunks = Math.ceil(encBuf.length / this.chunkBytes);
-          bundleChunks = [];
-          bundleChunkGitShas = [];
-          for (let i = 0; i < totalChunks; i++) {
-            const start = i * this.chunkBytes;
-            const end = Math.min(start + this.chunkBytes, encBuf.length);
-            const sliceBuf = encBuf.subarray(start, end);
-            const partIdx = String(i).padStart(3, '0');
-            const partName = `${item.conversationId}.part${partIdx}.agyenc`;
-            const partPath = `${bundlesDir}/${partName}`;
-            keepNames.add(partName);
-            const existingSha = bundleShaMap.get(partName) || null;
+          // Full v2 Base Snapshot (fresh upload, upgrade from v1, conflict resolution, or periodic compaction!)
+          const newBaseId = crypto.randomUUID();
+          const baseTag = newBaseId.slice(0, 8);
+          const upRes = await uploadEncryptedPayload(
+            `${bundlesDir}/${id}.base.${baseTag}`,
+            encBuf,
+            `base ${id.slice(0, 8)}`,
+            (done, tot) => {
+              onProgress({
+                peerId: stats.peerId,
+                peerName: stats.peerName,
+                phase: 'push',
+                percent: progressPct(0.4 + (done / tot) * 0.55),
+                message: `(${completed + 1}/${totalTasks}) 并发上传分片 ${done}/${tot}: ${item.title}`,
+              });
+            },
+            itemAdditions,
+            itemDeletions
+          );
+          itemUploadedBytes += encBuf.length;
 
-            onProgress({
-              peerId: stats.peerId,
-              peerName: stats.peerName,
-              phase: 'push',
-              percent: progressPct(i / totalChunks),
-              message: `(${completed + 1}/${totalTasks}) 分片上传 ${i + 1}/${totalChunks}: ${item.title}`,
-            });
+          // Prune all old v1 bundles, old base snapshots, and rolled-up deltas for this conversation
+          await queueObsoleteConvFilesDeletion(
+            id,
+            new Set(upRes.keepPaths),
+            'prune obsolete bundle',
+            itemAdditions,
+            itemDeletions
+          );
 
-            const newSha = await this._withRetry(() =>
-              this._putFileBuffer(
-                token,
-                owner,
-                repo,
-                branch,
-                partPath,
-                sliceBuf,
-                `sync: update bundle ${item.conversationId.slice(0, 8)} part ${i + 1}/${totalChunks} from ${config.deviceName || 'device'}`,
-                existingSha
-              )
-            );
-            if (newSha) bundleShaMap.set(partName, newSha);
-            bundleChunks.push(partPath);
-            bundleChunkGitShas.push(newSha || null);
-          }
+          newCloudEntry = {
+            ...item,
+            bundleFormat: 2,
+            baseId: newBaseId,
+            bundlePath: upRes.path,
+            bundleGitSha: upRes.gitSha,
+            bundleChunks: upRes.chunks,
+            bundleChunkGitShas: upRes.chunkGitShas,
+            baseBundleSha256: encSha256,
+            deltas: [],
+            casBlobRefs: exportRes.allCasBlobRefs,
+            bundleSha256: encSha256,
+            bundleSize: encBuf.length,
+            uploadedBy: config.deviceName || 'device',
+            uploadedAt: Date.now(),
+          };
+
+          newConvMeta = {
+            baseId: newBaseId,
+            deltaSeq: 0,
+            dbRowState: exportRes.dbRowState,
+            brainFileHashes: exportRes.brainFileHashes,
+          };
+
+          const chunkNote = upRes.chunks ? `, ${upRes.chunks.length} 分片` : '';
+          const casNote =
+            exportRes.allCasBlobRefs.length > 0
+              ? `, 附件 ${missingCas.length} 新传 / ${exportRes.allCasBlobRefs.length - missingCas.length} 秒复用`
+              : '';
+          onLog(
+            'success',
+            `[GitHub] → 加密上传成功: ${item.title} (${formatSizeShort(encBuf.length)}${chunkNote}${casNote})`
+          );
         }
 
-        // Remove any stale/excess chunks left over from previous uploads of this conversation
-        await cleanupBundleFiles(item.conversationId, keepNames, 'prune obsolete chunk');
+        // All uploads for this conversation succeeded -> atomically merge staged additions/deletions/blobs!
+        for (const [ap, asha] of itemAdditions.entries()) {
+          pendingTreeAdditions.set(ap, asha);
+          pendingTreeDeletions.delete(ap);
+        }
+        for (const dp of itemDeletions) {
+          if (!pendingTreeAdditions.has(dp)) {
+            pendingTreeDeletions.add(dp);
+          }
+        }
+        for (const [bh, bmeta] of itemNewBlobs.entries()) {
+          updatedBlobs[bh] = bmeta;
+          addedBlobsInThisRun.set(bh, bmeta);
+          stats.casUploaded += 1;
+        }
+        pendingUploadedBytes += itemUploadedBytes;
 
-        const bundleSha256 = sha256Buffer(encBuf);
-        updatedCloudMap[item.conversationId] = {
-          ...item,
-          bundlePath,
-          bundleGitSha,
-          bundleChunks,
-          bundleChunkGitShas,
-          bundleSha256,
-          bundleSize: encBuf.length,
-          uploadedBy: config.deviceName || 'device',
-          uploadedAt: Date.now(),
-        };
-        delete updatedTombstones[item.conversationId];
-        pushedInThisRun.add(item.conversationId);
-        deletedInThisRun.delete(item.conversationId);
+        updatedCloudMap[id] = newCloudEntry;
+        delete updatedTombstones[id];
+        pushedInThisRun.add(id);
+        deletedInThisRun.delete(id);
 
-        // Record baseline in local syncState
-        syncState[item.conversationId] = {
-          syncedBundleSha256: bundleSha256,
-          syncedLocalHash: item.contentHash || '',
-          syncedRemoteTs: item.lastModifiedMs || 0,
-          syncedAt: Date.now(),
-        };
-        saveSyncState(config.dataDir, scopeKey, syncState);
-        stateDirty = false;
+        pendingLocalCommits.push({
+          id,
+          deleted: false,
+          syncStateEntry: {
+            syncedBundleSha256: newCloudEntry.bundleSha256,
+            syncedLocalHash: item.contentHash || '',
+            syncedRemoteTs: item.lastModifiedMs || 0,
+            syncedAt: Date.now(),
+          },
+          convSyncMeta: newConvMeta,
+        });
 
         manifestDirty = true;
         stats.pushed += 1;
         pushesSinceCheckpoint += 1;
-        const chunkNote = bundleChunks ? ` (${bundleChunks.length} 分片)` : '';
-        onLog(
-          'success',
-          `[GitHub] → 加密上传成功: ${item.title} (${(encBuf.length / 1024).toFixed(1)} KB${chunkNote})`
-        );
 
-        // Periodic checkpoint commit so progress isn't lost if a long sync is interrupted
-        if (pushesSinceCheckpoint >= 5 || encBuf.length >= 8 * 1024 * 1024) {
-          await commitManifestCheckpoint(false);
+        // Periodic atomic checkpoint commit so progress is never lost on huge initial syncs
+        if (pushesSinceCheckpoint >= 5 || pendingUploadedBytes >= 16 * 1024 * 1024) {
+          await commitCheckpoint(false);
           pushesSinceCheckpoint = 0;
         }
       } catch (err) {
@@ -1042,18 +1902,20 @@ class GitHubCloudSync {
       completed += 1;
     }
 
-    // ==================== 6. Final manifest commit & state persist ====================
-    if (manifestDirty) {
-      await commitManifestCheckpoint(true);
-    }
-    if (stateDirty) {
+    // ==================== 6. Final atomic commit & state persist ====================
+    if (manifestDirty || pendingTreeAdditions.size > 0 || pendingTreeDeletions.size > 0) {
+      await commitCheckpoint(true);
+    } else if (pendingLocalCommits.length > 0) {
+      flushPendingLocalState();
+    } else if (stateDirty) {
       saveSyncState(config.dataDir, scopeKey, syncState);
     }
 
     const parts = [
-      `拉取 ${stats.pulled} 个`,
-      `推送 ${stats.pushed} 个`,
+      `拉取 ${stats.pulled} 个${stats.pulledDeltas > 0 ? `（含 ${stats.pulledDeltas} 次增量）` : ''}`,
+      `推送 ${stats.pushed} 个${stats.pushedDeltas > 0 ? `（含 ${stats.pushedDeltas} 次增量）` : ''}`,
     ];
+    if (stats.casReused > 0) parts.push(`复用附件 ${stats.casReused} 个`);
     if (stats.deletedRemote > 0) parts.push(`删云端 ${stats.deletedRemote} 个`);
     if (stats.deletedLocal > 0) parts.push(`删本机 ${stats.deletedLocal} 个`);
     parts.push(`一致 ${stats.skipped} 个`);
@@ -1071,7 +1933,7 @@ class GitHubCloudSync {
 
     return {
       stats,
-      cloudCount: Object.keys(updatedCloudMap).length,
+      cloudCount: Object.keys(remote.data.conversations).length,
     };
   }
 }
@@ -1079,4 +1941,5 @@ class GitHubCloudSync {
 module.exports = {
   GitHubCloudSync,
   parseRepoSlug,
+  runWithConcurrency,
 };

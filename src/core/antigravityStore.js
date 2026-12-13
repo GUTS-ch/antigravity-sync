@@ -3,13 +3,27 @@ const path = require('node:path');
 const os = require('node:os');
 const zlib = require('node:zlib');
 const crypto = require('node:crypto');
-const { sha256Buffer } = require('./crypto');
+const { sha256Buffer, sha256File } = require('./crypto');
 const {
   rewriteConversationDbPaths,
   rewriteBrainTextFiles,
   rewriteSummaryRecordsInPlace,
   createAntigravityPathTransformer,
 } = require('./pathRewriter');
+const {
+  CAS_MIN_BYTES,
+  compressSelective,
+  decompressSelective,
+  encodeV2Bundle,
+  decodeBundleAnyVersion,
+} = require('./bundleFormat');
+const {
+  DeltaMismatchError,
+  computeDbRowState,
+  exportSqliteDelta,
+  applySqliteDeltaToDb,
+  deleteConvSyncMeta,
+} = require('./rowDigestStore');
 
 let DatabaseSync = null;
 try {
@@ -32,6 +46,9 @@ function safeStat(filePath) {
   }
 }
 
+// Dependency / VCS / cache directories inside brain/scratch that should never be synced
+const SKIP_BRAIN_DIR_NAMES = new Set(['node_modules', '.git', '__pycache__', '.venv', 'venv']);
+
 function collectFilesRecursive(rootDir, opts = {}) {
   const { skipLogs = true, maxFileBytes = 50 * 1024 * 1024 } = opts;
   const results = [];
@@ -45,6 +62,9 @@ function collectFilesRecursive(rootDir, opts = {}) {
       return;
     }
     for (const entry of entries) {
+      if (entry.isDirectory() && SKIP_BRAIN_DIR_NAMES.has(entry.name)) {
+        continue;
+      }
       const fullPath = path.join(dir, entry.name);
       const relPath = path.relative(rootDir, fullPath).replace(/\\/g, '/');
       if (
@@ -549,6 +569,240 @@ function exportConversationBundle(dataDir, conversationId, options = {}) {
   return zlib.gzipSync(jsonBuf, { level: 6 });
 }
 
+/**
+ * Compute authoritative effectiveLastModifiedMs for a conversation.
+ */
+function computeEffectiveLastModifiedMs(summaryRecords, dbStat, walStat, annStat, brainFiles) {
+  const summaryTs =
+    summaryRecords && summaryRecords.summary && summaryRecords.summary.last_modified_time
+      ? Date.parse(String(summaryRecords.summary.last_modified_time.v || '')) || 0
+      : 0;
+  const brainMaxMtimeMs = brainFiles.length > 0 ? Math.max(...brainFiles.map((f) => Math.floor(f.mtimeMs || 0))) : 0;
+  const hasLiveWal = Boolean(walStat && walStat.size > 0);
+  return summaryTs > 0
+    ? Math.max(summaryTs, hasLiveWal ? Math.floor(walStat.mtimeMs) : 0, brainMaxMtimeMs)
+    : Math.max(
+        dbStat ? Math.floor(dbStat.mtimeMs) : 0,
+        walStat ? Math.floor(walStat.mtimeMs) : 0,
+        annStat ? Math.floor(annStat.mtimeMs) : 0,
+        brainMaxMtimeMs
+      );
+}
+
+/**
+ * Export a conversation into a v2 binary framed bundle (`AGYB`), with:
+ * - Zero Base64 bloat for SQLite DB and binary media
+ * - Content-addressed storage (CAS) externalization for large brain/ files (> 64 KB)
+ * - Optional SQLite row-level delta export (`kind: 'delta'`) + incremental brain/ diff
+ */
+function exportConversationBundleV2(dataDir, conversationId, options = {}) {
+  const {
+    includeBrain = true,
+    skipLogs = true,
+    useCas = true,
+    casMinBytes = CAS_MIN_BYTES,
+    tryDelta = false,
+    baseConvMeta = null,
+    maxDeltaBytes = 15 * 1024 * 1024,
+  } = options;
+
+  const dbPath = path.join(dataDir, 'conversations', `${conversationId}.db`);
+  const walPath = path.join(dataDir, 'conversations', `${conversationId}.db-wal`);
+  const annPath = path.join(dataDir, 'annotations', `${conversationId}.pbtxt`);
+  const convBrainDir = path.join(dataDir, 'brain', conversationId);
+
+  const dbStat = safeStat(dbPath);
+  const walStat = safeStat(walPath);
+  const annStat = safeStat(annPath);
+  const annBuf = fs.existsSync(annPath) ? fs.readFileSync(annPath) : null;
+  const brainFiles = includeBrain ? collectFilesRecursive(convBrainDir, { skipLogs }) : [];
+  const summaryRecords = extractSummaryRecords(dataDir, conversationId);
+  const effectiveLastModifiedMs = computeEffectiveLastModifiedMs(summaryRecords, dbStat, walStat, annStat, brainFiles);
+  const dbMtimeMs = Math.max(dbStat ? dbStat.mtimeMs : 0, walStat ? walStat.mtimeMs : 0) || null;
+  const annMtimeMs = annStat ? annStat.mtimeMs : null;
+
+  // Hash all brain files for CAS deduplication & incremental brain diffs
+  const brainFileHashes = {};
+  const allCasBlobRefsSet = new Set();
+  const brainWithHashes = brainFiles.map((f) => {
+    const sha256 = sha256File(f.fullPath);
+    brainFileHashes[f.relPath] = sha256;
+    if (useCas && f.size > casMinBytes) {
+      allCasBlobRefsSet.add(sha256);
+    }
+    return { ...f, sha256 };
+  });
+  const allCasBlobRefs = [...allCasBlobRefsSet];
+
+  // Attempt SQLite row-level delta if caller requested it and we have a valid base row state
+  if (tryDelta && baseConvMeta && baseConvMeta.dbRowState && fs.existsSync(dbPath)) {
+    const deltaRes = exportSqliteDelta(dbPath, baseConvMeta.dbRowState, { maxDeltaBytes });
+    if (deltaRes.eligible) {
+      const prevBrainHashes = baseConvMeta.brainFileHashes || {};
+      const changedBrainEntries = [];
+      const casCandidatesMap = new Map();
+      const bodySegments = [deltaRes.deltaPayloadBuf];
+      if (annBuf) bodySegments.push(annBuf);
+
+      for (const f of brainWithHashes) {
+        if (prevBrainHashes[f.relPath] === f.sha256) {
+          continue; // File unchanged since previous sync!
+        }
+        if (useCas && f.size > casMinBytes) {
+          changedBrainEntries.push({
+            relPath: f.relPath,
+            mtimeMs: f.mtimeMs,
+            size: f.size,
+            sha256: f.sha256,
+            storage: 'cas',
+          });
+          if (!casCandidatesMap.has(f.sha256)) {
+            casCandidatesMap.set(f.sha256, { sha256: f.sha256, fullPath: f.fullPath, relPath: f.relPath, size: f.size });
+          }
+        } else {
+          const rawFile = fs.readFileSync(f.fullPath);
+          const { buffer: compBuf, compression } = compressSelective(rawFile, f.relPath);
+          changedBrainEntries.push({
+            relPath: f.relPath,
+            mtimeMs: f.mtimeMs,
+            size: f.size,
+            sha256: f.sha256,
+            storage: 'inline',
+            compression,
+            bodyLength: compBuf.length,
+          });
+          bodySegments.push(compBuf);
+        }
+      }
+
+      const deletedBrainRelPaths = [];
+      for (const oldRel of Object.keys(prevBrainHashes)) {
+        if (!(oldRel in brainFileHashes)) {
+          deletedBrainRelPaths.push(oldRel);
+        }
+      }
+
+      const header = {
+        kind: 'delta',
+        conversationId,
+        sourceDataDir: path.resolve(dataDir),
+        exportedAt: Date.now(),
+        effectiveLastModifiedMs,
+        dbMtimeMs,
+        annMtimeMs,
+        annBodyLength: annBuf ? annBuf.length : 0,
+        deltaMeta: deltaRes.deltaMeta,
+        brainFiles: changedBrainEntries,
+        deletedBrainRelPaths,
+        summaryRecords,
+      };
+
+      const bundleBuf = encodeV2Bundle(header, bodySegments);
+      return {
+        kind: 'delta',
+        bundleBuf,
+        casCandidates: [...casCandidatesMap.values()],
+        allCasBlobRefs,
+        dbRowState: deltaRes.newRowState,
+        brainFileHashes,
+        effectiveLastModifiedMs,
+        changedRowCount: deltaRes.changedRowCount,
+        deletedRowCount: deltaRes.deletedRowCount,
+      };
+    }
+  }
+
+  // Full v2 binary snapshot (zero Base64 bloat + CAS externalization for large media)
+  const dbBuf = snapshotSqliteDb(dbPath);
+  const dbSha256 = dbBuf ? sha256Buffer(dbBuf) : null;
+  let dbCompBuf = null;
+  let dbCompression = 'none';
+  if (dbBuf) {
+    const level = dbBuf.length > 20 * 1024 * 1024 ? 4 : 6;
+    dbCompBuf = zlib.gzipSync(dbBuf, { level });
+    dbCompression = 'gzip';
+  }
+
+  const dbRowState = fs.existsSync(dbPath) ? computeDbRowState(dbPath) : null;
+
+  const bodySegments = [];
+  if (dbCompBuf) bodySegments.push(dbCompBuf);
+  if (annBuf) bodySegments.push(annBuf);
+
+  const brainEntries = [];
+  const casCandidatesMap = new Map();
+  for (const f of brainWithHashes) {
+    if (useCas && f.size > casMinBytes) {
+      brainEntries.push({
+        relPath: f.relPath,
+        mtimeMs: f.mtimeMs,
+        size: f.size,
+        sha256: f.sha256,
+        storage: 'cas',
+      });
+      if (!casCandidatesMap.has(f.sha256)) {
+        casCandidatesMap.set(f.sha256, { sha256: f.sha256, fullPath: f.fullPath, relPath: f.relPath, size: f.size });
+      }
+    } else {
+      const rawFile = fs.readFileSync(f.fullPath);
+      const { buffer: compBuf, compression } = compressSelective(rawFile, f.relPath);
+      brainEntries.push({
+        relPath: f.relPath,
+        mtimeMs: f.mtimeMs,
+        size: f.size,
+        sha256: f.sha256,
+        storage: 'inline',
+        compression,
+        bodyLength: compBuf.length,
+      });
+      bodySegments.push(compBuf);
+    }
+  }
+
+  const header = {
+    kind: 'full',
+    conversationId,
+    sourceDataDir: path.resolve(dataDir),
+    exportedAt: Date.now(),
+    effectiveLastModifiedMs,
+    dbMtimeMs,
+    annMtimeMs,
+    dbSha256,
+    dbCompression,
+    dbBodyLength: dbCompBuf ? dbCompBuf.length : 0,
+    annBodyLength: annBuf ? annBuf.length : 0,
+    brainFiles: brainEntries,
+    summaryRecords,
+  };
+
+  const bundleBuf = encodeV2Bundle(header, bodySegments);
+  return {
+    kind: 'full',
+    bundleBuf,
+    casCandidates: [...casCandidatesMap.values()],
+    allCasBlobRefs,
+    dbRowState,
+    brainFileHashes,
+    effectiveLastModifiedMs,
+    changedRowCount: 0,
+    deletedRowCount: 0,
+  };
+}
+
+/**
+ * Quickly inspect the external CAS blob references required by a v2 bundle buffer
+ * (returns [] for legacy v1 bundles).
+ */
+function inspectBundleCasRefs(rawBuf) {
+  const decoded = decodeBundleAnyVersion(rawBuf);
+  if (decoded.formatVersion !== 2 || !decoded.header || !Array.isArray(decoded.header.brainFiles)) {
+    return [];
+  }
+  return decoded.header.brainFiles
+    .filter((bf) => bf && bf.storage === 'cas' && bf.sha256)
+    .map((bf) => ({ relPath: bf.relPath, sha256: bf.sha256, size: bf.size || 0 }));
+}
+
 function backupExistingConversation(dataDir, conversationId, prefix = '') {
   const backupRoot = path.join(dataDir, '.sync_backups');
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -823,6 +1077,8 @@ function deleteLocalConversation(dataDir, conversationId, options = {}) {
     } catch {}
   }
 
+  deleteConvSyncMeta(dataDir, conversationId);
+
   const sumRes = deleteSummaryRecords(dataDir, conversationId);
   return {
     conversationId,
@@ -833,13 +1089,42 @@ function deleteLocalConversation(dataDir, conversationId, options = {}) {
 }
 
 /**
- * Import and safely merge a compressed conversation bundle into dataDir.
+ * Helper: compute SHA-256 of every brain file currently on disk for `conversationId`.
  */
-function importConversationBundle(dataDir, gzipBuf, options = {}) {
-  const { createBackup = true, targetMtimeMs = null } = options;
-  const jsonBuf = zlib.gunzipSync(gzipBuf);
-  const bundle = JSON.parse(jsonBuf.toString('utf8'));
+function computeBrainFileHashes(dataDir, conversationId, options = {}) {
+  const { includeBrain = true, skipLogs = true } = options;
+  if (!includeBrain) return {};
+  const convBrainDir = path.join(dataDir, 'brain', conversationId);
+  const files = collectFilesRecursive(convBrainDir, { skipLogs });
+  const map = {};
+  for (const f of files) {
+    try {
+      map[f.relPath] = sha256File(f.fullPath);
+    } catch {}
+  }
+  return map;
+}
 
+/**
+ * Import and safely merge a conversation bundle into dataDir.
+ * Transparently supports:
+ * - Legacy v1 gzipped JSON bundles
+ * - v2 binary framed full snapshots (`AGYB`, with inline + CAS brain files)
+ * - v2 binary framed SQLite row-level deltas (`AGYB` + `AGYD`, with incremental brain files)
+ */
+function importConversationBundle(dataDir, rawBuf, options = {}) {
+  const { createBackup = true, targetMtimeMs = null, casBuffers = null } = options;
+  const decoded = decodeBundleAnyVersion(rawBuf);
+
+  if (decoded.formatVersion === 2) {
+    return importConversationBundleV2(dataDir, decoded.header, decoded.body, {
+      createBackup,
+      targetMtimeMs,
+      casBuffers,
+    });
+  }
+
+  const bundle = decoded.bundle;
   if (!bundle || bundle.version !== 1 || !bundle.conversationId) {
     throw new Error('无效的同步数据包格式');
   }
@@ -966,9 +1251,238 @@ function importConversationBundle(dataDir, gzipBuf, options = {}) {
 
   return {
     conversationId: id,
+    kind: 'full',
     restoredDb: Boolean(bundle.dbB64),
     restoredAnnotation: Boolean(bundle.annotationB64),
     restoredBrainFiles: Array.isArray(bundle.brainFiles) ? bundle.brainFiles.length : 0,
+    remappedDbFields,
+    repairedDbFields,
+    summaryMerged,
+    summaryWarning,
+  };
+}
+
+function importConversationBundleV2(dataDir, header, body, options = {}) {
+  const { createBackup = true, targetMtimeMs = null, casBuffers = null } = options;
+  if (!header || header.version !== 2 || !header.conversationId) {
+    throw new Error('无效的 v2 同步数据包头部');
+  }
+
+  const id = header.conversationId;
+  if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
+    throw new Error(`非法的 conversationId: ${id}`);
+  }
+
+  const kind = header.kind === 'delta' ? 'delta' : 'full';
+  const convDir = path.join(dataDir, 'conversations');
+  const annDir = path.join(dataDir, 'annotations');
+  const brainDir = path.join(dataDir, 'brain', id);
+  const dbPath = path.join(convDir, `${id}.db`);
+
+  fs.mkdirSync(convDir, { recursive: true });
+  fs.mkdirSync(annDir, { recursive: true });
+
+  const sourceDataDir = header.sourceDataDir || null;
+  const pathTransform = createAntigravityPathTransformer(dataDir, sourceDataDir);
+
+  let offset = 0;
+  const sliceBody = (len) => {
+    const n = Number(len) || 0;
+    if (n < 0 || offset + n > body.length) {
+      throw new Error(`v2 同步数据包体长度越界 (offset=${offset}, len=${n}, total=${body.length})`);
+    }
+    const s = body.subarray(offset, offset + n);
+    offset += n;
+    return s;
+  };
+
+  // Pre-slice primary DB/delta + annotation + inline brain segments before mutating disk
+  let dbBodySlice = null;
+  let deltaBodySlice = null;
+  if (kind === 'delta') {
+    const deltaLen = header.deltaMeta ? Number(header.deltaMeta.deltaBodyLength) || 0 : 0;
+    if (deltaLen > 0) deltaBodySlice = sliceBody(deltaLen);
+  } else {
+    const dbLen = Number(header.dbBodyLength) || 0;
+    if (dbLen > 0) dbBodySlice = sliceBody(dbLen);
+  }
+
+  const annLen = Number(header.annBodyLength) || 0;
+  const annSlice = annLen > 0 ? sliceBody(annLen) : null;
+
+  const brainFileSpecs = Array.isArray(header.brainFiles) ? header.brainFiles : [];
+  const resolvedBrainPayloads = [];
+  for (const bf of brainFileSpecs) {
+    if (bf.storage === 'inline') {
+      const compSlice = sliceBody(bf.bodyLength || 0);
+      resolvedBrainPayloads.push({ ...bf, compSlice });
+    } else if (bf.storage === 'cas') {
+      resolvedBrainPayloads.push({ ...bf, compSlice: null });
+    }
+  }
+
+  // Backup existing conversation before mutating live files
+  if (createBackup) {
+    backupExistingConversation(dataDir, id);
+  }
+
+  // 1. Apply SQLite DB (Full replace OR Row-Level Delta)
+  let remappedDbFields = 0;
+  let repairedDbFields = 0;
+  let restoredDb = false;
+
+  if (kind === 'delta') {
+    if (deltaBodySlice) {
+      const deltaRes = applySqliteDeltaToDb(dbPath, deltaBodySlice, header.deltaMeta, dataDir, sourceDataDir, {
+        renameWithRetry: renameSyncWithRetry,
+        unlinkWithRetry: unlinkSyncWithRetry,
+      });
+      remappedDbFields = deltaRes.modifiedFields || 0;
+      repairedDbFields = deltaRes.repairedFields || 0;
+      restoredDb = !deltaRes.dbUnchanged;
+    }
+  } else if (dbBodySlice) {
+    const dbBuf = decompressSelective(dbBodySlice, header.dbCompression || 'gzip');
+    if (header.dbSha256 && sha256Buffer(dbBuf) !== header.dbSha256) {
+      throw new Error(`对话 ${id} 数据校验失败 (SHA-256 不匹配)`);
+    }
+    const tmpPath = `${dbPath}.sync.tmp`;
+    fs.writeFileSync(tmpPath, dbBuf);
+
+    try {
+      const rwRes = rewriteConversationDbPaths(tmpPath, dataDir, sourceDataDir, { compact: true });
+      remappedDbFields = rwRes.modifiedFields;
+      repairedDbFields = rwRes.repairedFields || 0;
+    } catch {}
+
+    for (const suffix of ['-wal', '-shm']) {
+      const sidecar = `${dbPath}${suffix}`;
+      if (fs.existsSync(sidecar)) {
+        try {
+          unlinkSyncWithRetry(sidecar, 3);
+        } catch {}
+      }
+    }
+    try {
+      renameSyncWithRetry(tmpPath, dbPath, 5);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {}
+      if (err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES')) {
+        throw new Error(`对话 ${id.slice(0, 8)} 正在被 Antigravity 占用，无法写入，请切到其他对话或稍后重试`);
+      }
+      throw err;
+    }
+    restoredDb = true;
+  }
+
+  if (restoredDb && fs.existsSync(dbPath)) {
+    const desiredDbMtime = Math.max(
+      Number(targetMtimeMs) || 0,
+      Number(header.effectiveLastModifiedMs) || 0,
+      Number(header.dbMtimeMs) || 0
+    );
+    if (desiredDbMtime > 0) {
+      const t = new Date(desiredDbMtime);
+      try {
+        fs.utimesSync(dbPath, t, t);
+      } catch {}
+    }
+  }
+
+  // 2. Write annotation pbtxt (with path remapping)
+  if (annSlice) {
+    const annText = annSlice.toString('utf8');
+    const remappedAnn = pathTransform(annText);
+    const annDest = path.join(annDir, `${id}.pbtxt`);
+    fs.writeFileSync(annDest, remappedAnn, 'utf8');
+    if (header.annMtimeMs) {
+      const t = new Date(header.annMtimeMs);
+      try {
+        fs.utimesSync(annDest, t, t);
+      } catch {}
+    }
+  }
+
+  // 3. Restore brain/ files (inline + CAS blobs + delta deletions) & remap text paths
+  let restoredBrainCount = 0;
+  if (resolvedBrainPayloads.length > 0) {
+    fs.mkdirSync(brainDir, { recursive: true });
+    for (const bf of resolvedBrainPayloads) {
+      const safeRel = path.normalize(bf.relPath).replace(/^(\.\.(\/|\\|$))+/, '');
+      const destPath = path.join(brainDir, safeRel);
+      if (!destPath.startsWith(brainDir)) continue;
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+
+      if (bf.storage === 'inline') {
+        const plainBuf = decompressSelective(bf.compSlice, bf.compression || 'none');
+        if (bf.sha256 && sha256Buffer(plainBuf) !== bf.sha256) {
+          throw new Error(`附件 ${bf.relPath} 校验失败 (SHA-256 不匹配)`);
+        }
+        fs.writeFileSync(destPath, plainBuf);
+        restoredBrainCount += 1;
+      } else if (bf.storage === 'cas') {
+        const fetchedBuf = casBuffers && casBuffers.get ? casBuffers.get(bf.sha256) : null;
+        if (fetchedBuf) {
+          if (bf.sha256 && sha256Buffer(fetchedBuf) !== bf.sha256) {
+            throw new Error(`CAS 附件 ${bf.relPath} 校验失败 (SHA-256 不匹配)`);
+          }
+          fs.writeFileSync(destPath, fetchedBuf);
+          restoredBrainCount += 1;
+        } else {
+          // Reuse existing local file ONLY if its SHA-256 matches exact expected hash!
+          const existingMatch = fs.existsSync(destPath) && sha256File(destPath) === bf.sha256;
+          if (!existingMatch) {
+            throw new Error(`缺少 CAS 附件对象 (${bf.relPath}, ${String(bf.sha256 || '').slice(0, 12)})`);
+          }
+          restoredBrainCount += 1;
+        }
+      }
+
+      if (bf.mtimeMs) {
+        const t = new Date(bf.mtimeMs);
+        try {
+          fs.utimesSync(destPath, t, t);
+        } catch {}
+      }
+    }
+
+    try {
+      rewriteBrainTextFiles(brainDir, dataDir, sourceDataDir);
+    } catch {}
+  }
+
+  // Handle deleted brain files in delta mode safely
+  if (kind === 'delta' && Array.isArray(header.deletedBrainRelPaths) && header.deletedBrainRelPaths.length > 0) {
+    for (const rel of header.deletedBrainRelPaths) {
+      const safeRel = path.normalize(rel).replace(/^(\.\.(\/|\\|$))+/, '');
+      const target = path.join(brainDir, safeRel);
+      if (!target.startsWith(brainDir)) continue;
+      try {
+        if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+          fs.unlinkSync(target);
+        }
+      } catch {}
+    }
+  }
+
+  // 4. Merge conversation_summaries.db row-by-row
+  let summaryMerged = true;
+  let summaryWarning = null;
+  if (header.summaryRecords) {
+    rewriteSummaryRecordsInPlace(header.summaryRecords, dataDir, sourceDataDir);
+    const mergeRes = mergeSummaryRecordsWithRetry(dataDir, id, header.summaryRecords, 5);
+    summaryMerged = mergeRes.ok;
+    summaryWarning = mergeRes.error;
+  }
+
+  return {
+    conversationId: id,
+    kind,
+    restoredDb,
+    restoredAnnotation: Boolean(annSlice),
+    restoredBrainFiles: restoredBrainCount,
     remappedDbFields,
     repairedDbFields,
     summaryMerged,
@@ -981,7 +1495,11 @@ module.exports = {
   scanSingleConversation,
   scanConversations,
   exportConversationBundle,
+  exportConversationBundleV2,
+  inspectBundleCasRefs,
+  computeBrainFileHashes,
   importConversationBundle,
   deleteLocalConversation,
+  DeltaMismatchError,
   hasSqliteSupport: Boolean(DatabaseSync),
 };

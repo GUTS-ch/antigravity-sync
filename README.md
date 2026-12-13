@@ -10,7 +10,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square&logo=windows" alt="Platform" />
-  <img src="https://img.shields.io/badge/Version-v1.2.4-3B82F6?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-v1.3.0-3B82F6?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Encryption-AES--256--GCM-10B981?style=flat-square" alt="Encryption" />
   <img src="https://img.shields.io/badge/License-MIT-8B5CF6?style=flat-square" alt="License" />
 </p>
@@ -28,7 +28,7 @@
 ## 🚀 核心特性
 
 - **三模全场景同步（云端异步 + 局域网直连 + 中继）**
-  - **☁️ GitHub 私有仓库云端同步（v1.2 新增，跨网推荐）**：纯 HTTPS API 直连，**免装 Git**、自动兼容系统代理（如 FlClash）。所有对话先在本地用同步密钥做 AES-256-GCM 加密再上传，**无需两台电脑同时开机**（公司下班前推送，回家开机随时拉取），内置「✨ 一键创建私有同步仓库」与「🔍 云端差异对比」。
+  - **☁️ GitHub 私有仓库云端同步（v1.3 增量加速，跨网推荐）**：纯 HTTPS API 直连，**免装 Git**、自动兼容系统代理（如 FlClash）。支持 **SQLite 行级增量同步**、**大附件 CAS 内容寻址去重**、**二进制 v2 封装** 与 **Git Data API 并发上传 + 单次原子提交**；所有数据先在本地 AES-256-GCM 加密再上传，**无需两台电脑同时开机**，内置「✨ 一键创建私有同步仓库」与「🔍 云端差异对比」。
   - **📡 局域网零配置直连**：同一 Wi-Fi / 路由器下的终端通过 HMAC 签名 UDP 广播在 3 秒内自动发现彼此，直接建立高速局域网加密通道。
   - **🌐 跨公网中继模式（可选）**：附带轻量级中继服务端 [`relay-server/server.js`](./relay-server/server.js)，部署到任意云服务器/NAS（或软件内一键启动本机中继）即可跨网实时同步。
 - **端到端加密（E2EE）**
@@ -61,7 +61,7 @@ flowchart LR
 ## 📦 快速开始
 
 ### 1. 下载便携版（推荐）
-前往本仓库的 **[Releases](../../releases)** 页面下载最新的 `Antigravity-Sync-1.2.4-Portable.exe`，无需安装 Node.js 或 Python，双击即可运行。
+前往本仓库的 **[Releases](../../releases)** 页面下载最新的 `Antigravity-Sync-1.3.0-Portable.exe`，无需安装 Node.js 或 Python，双击即可运行。
 
 ### 2. 跨网络异步同步（推荐：GitHub 私有仓库）
 1. 打开 **Antigravity Sync**，先登录你的「同步账号」与「同步密钥」（多台电脑保持完全一致）。
@@ -105,10 +105,8 @@ npm install
 # 启动桌面端开发运行
 npm start
 
-# 运行自动化测试（Protobuf 路径重写 + 端到端双向同步 + GitHub 云端加密同步）
-node test/path-rewriter.test.js
-node test/e2e-sync.test.js
-node test/github-sync.test.js
+# 运行全部自动化测试（Protobuf 路径重写 + 端到端双向同步 + GitHub 云端同步 + v1.3 增量/CAS/原子提交）
+npm test
 
 # 打包 Windows x64 独立便携 exe
 npm run build:win
@@ -125,11 +123,14 @@ antigravity-sync/
 │   └── server.js               # 跨公网轻量中继信令服务端
 ├── src/
 │   ├── core/
-│   │   ├── antigravityStore.js # Antigravity 数据扫描、VACUUM 快照与安全合并
+│   │   ├── antigravityStore.js # Antigravity 数据扫描、v2/增量导出与安全合并
+│   │   ├── bundleFormat.js     # 二进制 v2 (`AGYB`) / SQLite 增量 (`AGYD`) 封装与选择性压缩
 │   │   ├── crypto.js           # scrypt 密钥派生 + AES-256-GCM 端到端加密
 │   │   ├── diffEngine.js       # 双向增量差异比对与冲突策略
-│   │   ├── githubSync.js       # GitHub 私有仓库 REST API 端到端加密云同步
+│   │   ├── githubSync.js       # GitHub Git Data API 并发原子提交、CAS 去重与增量云同步
 │   │   ├── pathRewriter.js     # Protobuf 二进制安全路径重映射与一键修复
+│   │   ├── rowDigestStore.js   # SQLite 7 表逐行摘要计算、行级差分与原子合并
+│   │   ├── syncStateStore.js   # 本地同步基线账本（防循环拉取与防误删）
 │   │   └── syncNode.js         # 局域网 UDP 发现 + HTTP/Relay 双模同步节点
 │   ├── renderer/               # Electron 桌面端前端界面
 │   ├── configStore.js          # 本地配置持久化
@@ -138,7 +139,8 @@ antigravity-sync/
 └── test/
     ├── e2e-sync.test.js        # 端到端同步自动化测试
     ├── github-sync.test.js     # GitHub 私有仓库云同步测试
-    └── path-rewriter.test.js   # Protobuf 路径重写与完整性测试
+    ├── path-rewriter.test.js   # Protobuf 路径重写与完整性测试
+    └── v130-incremental.test.js # v1.3.0 行级增量、CAS 去重与 Git Data API 测试
 ```
 
 ---

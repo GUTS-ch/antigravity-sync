@@ -679,6 +679,15 @@ function rewriteBrainTextFiles(brainConvDir, targetDataDir, sourceDataDir = null
     for (const ent of entries) {
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
+        if (
+          ent.name === 'node_modules' ||
+          ent.name === '.git' ||
+          ent.name === '__pycache__' ||
+          ent.name === '.venv' ||
+          ent.name === 'venv'
+        ) {
+          continue;
+        }
         walk(full);
       } else if (ent.isFile()) {
         const ext = path.extname(ent.name).toLowerCase();
@@ -841,6 +850,7 @@ function repairLocalDataDirPaths(dataDir, options = {}) {
 }
 
 module.exports = {
+  tryDecodeCleanUtf8,
   isValidProtobufWire,
   tryRepairCorruptedNestedSlice,
   repairCorruptedProtobufBytes,

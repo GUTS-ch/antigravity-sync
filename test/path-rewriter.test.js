@@ -208,45 +208,86 @@ function testSelfHealCorruptedProtobufs() {
 }
 
 function testRealHeyteaDbDryRunOnCopy() {
-  console.log('=== [5/5] 测试：用本机真实 HEYTEA 同步对话的临时副本验证 Protobuf 解析与重写 ===');
-  const convDir = 'C:/Users/碇真嗣/.gemini/antigravity/conversations';
+  console.log('=== [5/5] 测试：用本机真实 Antigravity 对话临时副本验证双向 Protobuf 路径重写 ===');
+  const localDataDir = path.join(os.homedir(), '.gemini', 'antigravity');
+  const convDir = path.join(localDataDir, 'conversations');
   if (!fs.existsSync(convDir)) {
     console.log('  (跳过：无本机数据目录)');
     return;
   }
-  const files = fs.readdirSync(convDir).filter((f) => f.endsWith('.db'));
+  // Pick a real local DB (prefer moderate size < 15 MB for fast test) whose live steps actually contain `.gemini/antigravity`
+  const files = fs
+    .readdirSync(convDir)
+    .filter((f) => f.endsWith('.db'))
+    .map((f) => ({ name: f, size: fs.statSync(path.join(convDir, f)).size }))
+    .filter((x) => x.size > 4096 && x.size < 15 * 1024 * 1024)
+    .sort((a, b) => a.size - b.size);
+
   let targetFile = null;
   for (const f of files) {
-    if (fs.readFileSync(path.join(convDir, f)).includes(Buffer.from('HEYTEA'))) {
-      targetFile = f;
-      break;
+    let db;
+    try {
+      db = new DatabaseSync(path.join(convDir, f.name), { readOnly: true });
+      const rows = db.prepare('SELECT step_payload FROM steps WHERE step_payload IS NOT NULL').all();
+      const hasAntigravityPath = rows.some((r) => {
+        const buf = Buffer.from(r.step_payload);
+        return (
+          buf.includes(Buffer.from('.gemini\\antigravity')) ||
+          buf.includes(Buffer.from('.gemini/antigravity')) ||
+          buf.includes(Buffer.from('.gemini\\\\antigravity'))
+        );
+      });
+      if (hasAntigravityPath) {
+        targetFile = f.name;
+        break;
+      }
+    } catch {
+      // skip locked/unreadable db
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch {}
+      }
     }
   }
   if (!targetFile) {
-    console.log('  (跳过：未找到含 HEYTEA 的对话)');
+    console.log('  (跳过：未找到含本机 .gemini/antigravity 路径的活跃对话)');
     return;
   }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-real-copy-'));
-  const copyPath = path.join(tmpDir, targetFile);
-  fs.copyFileSync(path.join(convDir, targetFile), copyPath);
+  try {
+    const copyPath = path.join(tmpDir, targetFile);
+    fs.copyFileSync(path.join(convDir, targetFile), copyPath);
 
-  const targetDir = 'C:\\Users\\碇真嗣\\.gemini\\antigravity';
-  const rw = rewriteConversationDbPaths(copyPath, targetDir);
-  assert.ok(rw.modifiedFields > 0, `应在真实对话副本 ${targetFile} 中重写至少 1 处路径`);
+    const syntheticTargetDir = 'C:\\Users\\SYNTHETIC_PEER_USER\\.gemini\\antigravity';
+    const rw = rewriteConversationDbPaths(copyPath, syntheticTargetDir, localDataDir);
+    assert.ok(rw.modifiedFields > 0, `应在真实对话副本 ${targetFile} 中重写至少 1 处路径`);
 
-  // Verify SQLite integrity_check passes!
-  const db = new DatabaseSync(copyPath, { readOnly: true });
-  const integrity = db.prepare('PRAGMA integrity_check;').get();
-  db.close();
-  assert.equal(integrity.integrity_check, 'ok');
+    const db = new DatabaseSync(copyPath, { readOnly: true });
+    const integrity = db.prepare('PRAGMA integrity_check;').get();
+    db.close();
+    assert.equal(integrity.integrity_check, 'ok');
 
-  // Verify second pass changes 0 fields (fully rewritten & valid protobuf)
-  const rw2 = rewriteConversationDbPaths(copyPath, targetDir);
-  assert.equal(rw2.modifiedFields, 0, '二次扫描该真实对话副本应为 0 处需修改');
+    // Second pass must be idempotent (0 changes)
+    const rw2 = rewriteConversationDbPaths(copyPath, syntheticTargetDir, localDataDir);
+    assert.equal(rw2.modifiedFields, 0, '二次扫描该真实对话副本应为 0 处需修改');
 
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-  console.log(`  ✓ 真实对话副本 (${targetFile.slice(0, 8)}) 重写 ${rw.modifiedFields} 处路径，SQLite integrity_check = ok，二次幂等 = 0`);
+    // Round-trip back to localDataDir must also succeed with integrity_check = ok
+    const rwBack = rewriteConversationDbPaths(copyPath, localDataDir, syntheticTargetDir);
+    assert.ok(rwBack.modifiedFields > 0, '反向重写回本机用户名应至少修改 1 处路径');
+    const dbBack = new DatabaseSync(copyPath, { readOnly: true });
+    const integrityBack = dbBack.prepare('PRAGMA integrity_check;').get();
+    dbBack.close();
+    assert.equal(integrityBack.integrity_check, 'ok');
+
+    console.log(
+      `  ✓ 真实对话副本 (${targetFile.slice(0, 8)}) 双向重写 ${rw.modifiedFields}/${rwBack.modifiedFields} 处路径，SQLite integrity_check = ok，二次幂等 = 0`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 testProtobufRewrite();
