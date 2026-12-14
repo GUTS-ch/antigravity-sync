@@ -1,5 +1,12 @@
 # Changelog
 
+## [v1.3.1] - 2026-12-14
+### Fixed
+- **修复低上行带宽下上传超大对话（100+ MB）易触发 GitHub 边缘断连、瞬态 401 / HTML 400 导致整条对话失败的问题** (`src/core/githubSync.js`)：
+  - 将默认上传分片从 `4 MB` 调整为 **`2 MB`**（Base64 JSON ~2.67 MB），上传并发从 `4` 收敛为 **`2`**（下载保持 4 路并发），并通过全局上传并发信号量彻底消除「多 CAS 附件 × 多分片」嵌套并发（最高曾达 16 路），避免慢上行链路卡死或触发 GitHub 边缘慢传超时。
+  - 所有 GitHub 请求显式设置 `credentials: 'omit'`，杜绝 Electron Chromium 会话 Cookie 干扰 Bearer Token 鉴权。
+  - `_withRetry` 新增对**同次同步已验权后的瞬态 `401`**、GitHub 边缘 HTML `400 Bad request` 及带 `Retry-After` 的 `403` 次级限流的指数退避自动重试（最多 4 次）；同时保留 `401` 错误的 GitHub 原始诊断信息，不再一概误报为 Token 过期。
+
 ## [v1.3.0] - 2026-12-13
 ### Added
 - **SQLite 行级增量同步引擎（`AGYD`）** (`src/core/rowDigestStore.js`, `src/core/antigravityStore.js`, `src/core/githubSync.js`)：

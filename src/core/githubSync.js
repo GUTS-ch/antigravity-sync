@@ -22,10 +22,11 @@ const { computeSyncPlan } = require('./diffEngine');
 const { loadSyncState, saveSyncState } = require('./syncStateStore');
 
 const DEFAULT_API_BASE = 'https://api.github.com';
-const DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB ciphertext (~5.3 MB base64 JSON), safely below GitHub's edge HTTP body limit
+const DEFAULT_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MB ciphertext (~2.67 MB base64 JSON), avoids GitHub edge slow-body 400/401 drops on slow uplinks
 const MAX_SINGLE_CONVERSATION_BYTES = 300 * 1024 * 1024; // Up to 300 MB via automatic chunking
 const DEFAULT_REQUEST_TIMEOUT_MS = 60000; // 60s timeout per request to avoid infinite hangs on flaky proxies
-const DEFAULT_CONCURRENCY = 4; // Parallel blob uploads/downloads via Git Data API
+const DEFAULT_CONCURRENCY = 4; // Parallel downloads via Git Data API
+const DEFAULT_UPLOAD_CONCURRENCY = 2; // Bounded upload concurrency preventing GitHub edge/secondary-rate-limit drops
 const MAX_DELTAS_PER_BASE = 15; // Automatically compact into a fresh v2 base snapshot after 15 deltas
 const MAX_CUMULATIVE_DELTA_BYTES = 15 * 1024 * 1024;
 const TOMBSTONE_RETENTION_MS = 180 * 24 * 60 * 60 * 1000; // Keep tombstones for 180 days
@@ -62,19 +63,57 @@ function encodeGitHubPath(filePath) {
 }
 
 function formatFriendlyHttpError(status, rawMsg) {
+  const detail = rawMsg ? String(rawMsg).replace(/\s+/g, ' ').trim().slice(0, 180) : '';
   if (status === 401) {
-    return 'GitHub Token 无效或已过期 (401)，请重新检查 Personal Access Token';
+    return detail
+      ? `GitHub 鉴权失败 (401: ${detail})，请检查 Personal Access Token 或稍后重试`
+      : 'GitHub Token 无效或已过期 (401)，请重新检查 Personal Access Token';
   }
   if (status === 403) {
-    if (/rate limit/i.test(rawMsg || '')) {
-      return '触发 GitHub API 速率限制 (403)，请稍等几分钟再试';
+    if (/rate limit|abuse/i.test(detail)) {
+      return `触发 GitHub API 速率限制 (403: ${detail})，请稍等几分钟再试`;
     }
-    return `GitHub 权限不足 (403)：请确认 Token 已勾选 repo 权限 (${rawMsg})`;
+    return `GitHub 权限不足 (403)：请确认 Token 已勾选 repo 权限 (${detail})`;
   }
   if (status === 404) {
-    return `GitHub 仓库或文件不存在 (404)：${rawMsg}`;
+    return `GitHub 仓库或文件不存在 (404)：${detail}`;
   }
-  return `GitHub API 错误 (${status}): ${rawMsg}`;
+  return `GitHub API 错误 (${status}): ${detail}`;
+}
+
+/**
+ * Shared async semaphore limiting total in-flight operations across nested callers
+ * (prevents CAS-file concurrency x chunk concurrency from multiplying in-flight HTTP requests).
+ */
+function createConcurrencyLimiter(limit) {
+  const max = Math.max(1, Number(limit) || 1);
+  let active = 0;
+  const queue = [];
+  const drain = () => {
+    while (active < max && queue.length > 0) {
+      const { fn, resolve, reject } = queue.shift();
+      active += 1;
+      Promise.resolve()
+        .then(fn)
+        .then(
+          (val) => {
+            active -= 1;
+            drain();
+            resolve(val);
+          },
+          (err) => {
+            active -= 1;
+            drain();
+            reject(err);
+          }
+        );
+    }
+  };
+  return (fn) =>
+    new Promise((resolve, reject) => {
+      queue.push({ fn, resolve, reject });
+      drain();
+    });
 }
 
 /**
@@ -129,6 +168,12 @@ class GitHubCloudSync {
     this.chunkBytes = Number(options.chunkBytes) || DEFAULT_CHUNK_BYTES;
     this.requestTimeoutMs = Number(options.requestTimeoutMs) || DEFAULT_REQUEST_TIMEOUT_MS;
     this.concurrency = Math.max(1, Number(options.concurrency) || DEFAULT_CONCURRENCY);
+    this.uploadConcurrency = Math.max(
+      1,
+      Number(options.uploadConcurrency) || Math.min(this.concurrency, DEFAULT_UPLOAD_CONCURRENCY)
+    );
+    this.downloadConcurrency = Math.max(1, Number(options.downloadConcurrency) || this.concurrency);
+    this.retryBaseDelayMs = Number(options.retryBaseDelayMs) || 1500;
     this.maxDeltasPerBase = Number(options.maxDeltasPerBase) || MAX_DELTAS_PER_BASE;
     this.casMinBytes = options.casMinBytes !== undefined ? Number(options.casMinBytes) : undefined;
   }
@@ -143,7 +188,7 @@ class GitHubCloudSync {
       'X-GitHub-Api-Version': '2022-11-28',
       'Cache-Control': 'no-cache',
       Pragma: 'no-cache',
-      'User-Agent': 'Antigravity-Sync/1.3.0',
+      'User-Agent': 'Antigravity-Sync/1.3.1',
       ...extra,
     };
   }
@@ -152,7 +197,12 @@ class GitHubCloudSync {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
     try {
-      return await this.fetchFn(url, { cache: 'no-store', ...init, signal: controller.signal });
+      return await this.fetchFn(url, {
+        cache: 'no-store',
+        credentials: 'omit',
+        ...init,
+        signal: controller.signal,
+      });
     } catch (err) {
       if (err && (err.name === 'AbortError' || /aborted|timeout/i.test(err.message || ''))) {
         const timeoutErr = new Error(`网络请求超时 (${Math.round(this.requestTimeoutMs / 1000)}s)，请检查代理或网络状况`);
@@ -165,17 +215,34 @@ class GitHubCloudSync {
     }
   }
 
-  async _withRetry(fn, retries = 3) {
+  async _withRetry(fn, retries = 3, opts = {}) {
+    const { retryTransient401 = false } = opts;
     let lastErr;
     for (let attempt = 0; attempt <= retries; attempt++) {
       try {
         return await fn();
       } catch (err) {
         lastErr = err;
+        const isTransientHtml400 = err.status === 400 && Boolean(err.isHtmlEdgeError);
+        const isSecondaryRate403 =
+          err.status === 403 &&
+          (Number(err.retryAfterSec) > 0 || /secondary rate limit|abuse detection/i.test(err.rawMessage || ''));
+        const isTransient401 = err.status === 401 && retryTransient401;
         const retryable =
-          err.isTimeout || !err.status || err.status >= 500 || err.status === 429 || err.status === 408;
+          err.isTimeout ||
+          !err.status ||
+          err.status >= 500 ||
+          err.status === 429 ||
+          err.status === 408 ||
+          isTransientHtml400 ||
+          isSecondaryRate403 ||
+          isTransient401;
         if (!retryable || attempt === retries) throw err;
-        await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+        const delayMs =
+          Number(err.retryAfterSec) > 0
+            ? Math.min(Number(err.retryAfterSec) * 1000, 30000)
+            : Math.min(15000, this.retryBaseDelayMs * Math.pow(2, attempt));
+        await new Promise((r) => setTimeout(r, delayMs));
       }
     }
     throw lastErr;
@@ -194,12 +261,18 @@ class GitHubCloudSync {
     });
 
     const text = await res.text();
+    const contentType = res.headers && typeof res.headers.get === 'function' ? res.headers.get('content-type') || '' : '';
+    const retryAfterRaw = res.headers && typeof res.headers.get === 'function' ? res.headers.get('retry-after') : null;
+    const retryAfterSec = retryAfterRaw && /^\d+$/.test(String(retryAfterRaw).trim()) ? Number(String(retryAfterRaw).trim()) : 0;
+    const isHtmlEdgeError = /text\/html/i.test(contentType) || /^\s*(<!doctype|<html)/i.test(text.slice(0, 120));
+
     let json = null;
     if (text) {
       try {
         json = JSON.parse(text);
       } catch {
-        json = { message: text.slice(0, 300) };
+        const titleMatch = text.match(/<title>([^<]+)<\/title>/i);
+        json = { message: titleMatch ? titleMatch[1].trim() : text.slice(0, 300) };
       }
     }
 
@@ -208,6 +281,9 @@ class GitHubCloudSync {
       const err = new Error(formatFriendlyHttpError(res.status, msg));
       err.status = res.status;
       err.body = json;
+      err.rawMessage = msg;
+      err.isHtmlEdgeError = isHtmlEdgeError;
+      err.retryAfterSec = retryAfterSec;
       throw err;
     }
     return json;
@@ -302,26 +378,37 @@ class GitHubCloudSync {
       return { commitSha: parentCommitSha, treeSha: baseTreeSha };
     }
 
-    const newTree = await this._withRetry(() =>
-      this._apiJson(token, 'POST', `/repos/${owner}/${repo}/git/trees`, {
-        base_tree: baseTreeSha,
-        tree: treeEntries,
-      })
+    const newTree = await this._withRetry(
+      () =>
+        this._apiJson(token, 'POST', `/repos/${owner}/${repo}/git/trees`, {
+          base_tree: baseTreeSha,
+          tree: treeEntries,
+        }),
+      4,
+      { retryTransient401: true }
     );
 
-    const newCommit = await this._withRetry(() =>
-      this._apiJson(token, 'POST', `/repos/${owner}/${repo}/git/commits`, {
-        message,
-        tree: newTree.sha,
-        parents: [parentCommitSha],
-      })
+    const newCommit = await this._withRetry(
+      () =>
+        this._apiJson(token, 'POST', `/repos/${owner}/${repo}/git/commits`, {
+          message,
+          tree: newTree.sha,
+          parents: [parentCommitSha],
+        }),
+      4,
+      { retryTransient401: true }
     );
 
-    await this._apiJson(
-      token,
-      'PATCH',
-      `/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`,
-      { sha: newCommit.sha, force: false }
+    await this._withRetry(
+      () =>
+        this._apiJson(
+          token,
+          'PATCH',
+          `/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`,
+          { sha: newCommit.sha, force: false }
+        ),
+      3,
+      { retryTransient401: true }
     );
 
     return { commitSha: newCommit.sha, treeSha: newTree.sha };
@@ -340,8 +427,13 @@ class GitHubCloudSync {
     if (res.status === 404) return null;
     if (!res.ok) {
       const txt = await res.text().catch(() => '');
+      const contentType = res.headers && typeof res.headers.get === 'function' ? res.headers.get('content-type') || '' : '';
+      const retryAfterRaw = res.headers && typeof res.headers.get === 'function' ? res.headers.get('retry-after') : null;
       const err = new Error(formatFriendlyHttpError(res.status, txt.slice(0, 200)));
       err.status = res.status;
+      err.rawMessage = txt.slice(0, 200);
+      err.isHtmlEdgeError = /text\/html/i.test(contentType) || /^\s*(<!doctype|<html)/i.test(txt.slice(0, 120));
+      err.retryAfterSec = retryAfterRaw && /^\d+$/.test(String(retryAfterRaw).trim()) ? Number(String(retryAfterRaw).trim()) : 0;
       throw err;
     }
     const arrBuf = await res.arrayBuffer();
@@ -373,8 +465,13 @@ class GitHubCloudSync {
     if (res.status === 404) return null;
     if (!res.ok) {
       const txt = await res.text().catch(() => '');
+      const contentType = res.headers && typeof res.headers.get === 'function' ? res.headers.get('content-type') || '' : '';
+      const retryAfterRaw = res.headers && typeof res.headers.get === 'function' ? res.headers.get('retry-after') : null;
       const err = new Error(`下载云端文件失败 (${res.status}): ${txt.slice(0, 200)}`);
       err.status = res.status;
+      err.rawMessage = txt.slice(0, 200);
+      err.isHtmlEdgeError = /text\/html/i.test(contentType) || /^\s*(<!doctype|<html)/i.test(txt.slice(0, 120));
+      err.retryAfterSec = retryAfterRaw && /^\d+$/.test(String(retryAfterRaw).trim()) ? Number(String(retryAfterRaw).trim()) : 0;
       throw err;
     }
     const arrBuf = await res.arrayBuffer();
@@ -797,17 +894,23 @@ class GitHubCloudSync {
 
     const downloadExact = async (filePath, gitBlobSha) => {
       if (gitBlobSha) {
-        const viaBlob = await this._withRetry(() => this._getBlobRawBuffer(token, owner, repo, gitBlobSha));
+        const viaBlob = await this._withRetry(() => this._getBlobRawBuffer(token, owner, repo, gitBlobSha), 4, {
+          retryTransient401: true,
+        });
         if (viaBlob) return viaBlob;
       }
-      return await this._withRetry(() => this._getFileRawBuffer(token, owner, repo, effectivePullRef, filePath));
+      return await this._withRetry(
+        () => this._getFileRawBuffer(token, owner, repo, effectivePullRef, filePath),
+        4,
+        { retryTransient401: true }
+      );
     };
 
     const downloadEncryptedDescriptor = async (desc, label, forceFreshBlobLookup = false, onChunkDone = null) => {
       if (Array.isArray(desc.chunks) && desc.chunks.length > 0) {
         const chunkShas = Array.isArray(desc.chunkGitShas) ? desc.chunkGitShas : [];
         let doneCount = 0;
-        const partBuffers = await runWithConcurrency(desc.chunks, this.concurrency, async (partPath, i) => {
+        const partBuffers = await runWithConcurrency(desc.chunks, this.downloadConcurrency, async (partPath, i) => {
           let blobSha = chunkShas[i] || null;
           if (forceFreshBlobLookup && !blobSha) {
             const meta = await this._withRetry(() =>
@@ -883,7 +986,7 @@ class GitHubCloudSync {
 
       const casBuffers = new Map();
       let fetchedCount = 0;
-      await runWithConcurrency(missingList, this.concurrency, async (sha256) => {
+      await runWithConcurrency(missingList, this.downloadConcurrency, async (sha256) => {
         const meta = remoteBlobsMap[sha256];
         if (!meta) {
           throw new Error(`云端清单缺少 CAS 附件元数据 (${sha256.slice(0, 12)})`);
@@ -964,7 +1067,7 @@ class GitHubCloudSync {
         if (canFastForwardDelta) {
           try {
             // Download all missing deltas in parallel, then apply sequentially in strict seq order
-            const encDeltas = await runWithConcurrency(pendingDeltas, this.concurrency, async (d) => {
+            const encDeltas = await runWithConcurrency(pendingDeltas, this.downloadConcurrency, async (d) => {
               const enc = await downloadAndVerifyEncrypted(
                 {
                   path: d.path,
@@ -1040,7 +1143,7 @@ class GitHubCloudSync {
 
           if (deltas.length > 0) {
             const orderedDeltas = [...deltas].sort((a, b) => a.seq - b.seq);
-            const encDeltas = await runWithConcurrency(orderedDeltas, this.concurrency, async (d) => {
+            const encDeltas = await runWithConcurrency(orderedDeltas, this.downloadConcurrency, async (d) => {
               const enc = await downloadAndVerifyEncrypted(
                 {
                   path: d.path,
@@ -1159,23 +1262,32 @@ class GitHubCloudSync {
     let manifestDirty = false;
     let pendingUploadedBytes = 0;
 
+    // Shared upload concurrency semaphore (prevents nested CAS x chunk concurrency explosion!)
+    const uploadLimit = createConcurrencyLimiter(useGitDataApi ? this.uploadConcurrency : 1);
+
     // Upload a single buffer into a scoped staging map (so failed conversations NEVER pollute pendingTreeAdditions!)
     const uploadSingleObject = async (filePath, buf, commitMsg, stageAdditions = pendingTreeAdditions, stageDeletions = pendingTreeDeletions) => {
-      if (useGitDataApi) {
-        const blobSha = await this._withRetry(() => this._createGitBlob(token, owner, repo, buf));
-        stageAdditions.set(filePath, blobSha);
-        stageDeletions.delete(filePath);
-        return blobSha;
-      }
-      const existingSha = existingPathsMap.get(filePath) || null;
-      const newSha = await this._withRetry(() =>
-        this._putFileBuffer(token, owner, repo, branch, filePath, buf, commitMsg, existingSha)
-      );
-      if (newSha) existingPathsMap.set(filePath, newSha);
-      return newSha;
+      return await uploadLimit(async () => {
+        if (useGitDataApi) {
+          const blobSha = await this._withRetry(() => this._createGitBlob(token, owner, repo, buf), 4, {
+            retryTransient401: true,
+          });
+          stageAdditions.set(filePath, blobSha);
+          stageDeletions.delete(filePath);
+          return blobSha;
+        }
+        const existingSha = existingPathsMap.get(filePath) || null;
+        const newSha = await this._withRetry(
+          () => this._putFileBuffer(token, owner, repo, branch, filePath, buf, commitMsg, existingSha),
+          4,
+          { retryTransient401: true }
+        );
+        if (newSha) existingPathsMap.set(filePath, newSha);
+        return newSha;
+      });
     };
 
-    // Upload an encrypted buffer (auto-chunking > 4 MB with parallel workers!)
+    // Upload an encrypted buffer (auto-chunking > 2 MB with bounded parallel workers!)
     const uploadEncryptedPayload = async (
       basePrefixPath,
       encBuf,
@@ -1218,7 +1330,7 @@ class GitHubCloudSync {
       let doneCount = 0;
       const chunkShas = await runWithConcurrency(
         chunkDefs,
-        useGitDataApi ? this.concurrency : 1,
+        useGitDataApi ? this.uploadConcurrency : 1,
         async (chunk) => {
           const sha = await uploadSingleObject(
             chunk.path,
@@ -1375,8 +1487,10 @@ class GitHubCloudSync {
             baseBlobs
           );
           const encManifest = encryptBuffer(Buffer.from(JSON.stringify(manifestObj), 'utf8'), keys.aesKey);
-          const manifestBlobSha = await this._withRetry(() =>
-            this._createGitBlob(token, owner, repo, encManifest)
+          const manifestBlobSha = await this._withRetry(
+            () => this._createGitBlob(token, owner, repo, encManifest),
+            4,
+            { retryTransient401: true }
           );
 
           const commitAdditions = new Map(pendingTreeAdditions);
@@ -1661,7 +1775,7 @@ class GitHubCloudSync {
           let casDone = 0;
           await runWithConcurrency(
             missingCas,
-            useGitDataApi ? this.concurrency : 1,
+            useGitDataApi ? this.uploadConcurrency : 1,
             async (cand) => {
               const rawBuf = fs.readFileSync(cand.fullPath);
               const { buffer: compBuf, compression } = compressSelective(rawBuf, cand.relPath);

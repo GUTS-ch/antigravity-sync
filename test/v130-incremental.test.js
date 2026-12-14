@@ -182,6 +182,8 @@ function createGitDataMockApi() {
   };
 
   let beforeNextRefPatchHook = null;
+  const injectedBlobErrors = [];
+  let rejectUserAuthOnce = false;
 
   function makeSha(tag, contentBuf) {
     return crypto.createHash('sha1').update(`${tag}:${seqNum++}:`).update(contentBuf || Buffer.alloc(0)).digest('hex');
@@ -223,13 +225,26 @@ function createGitDataMockApi() {
     return newCommitSha;
   }
 
-  function jsonRes(status, obj) {
+  function jsonRes(status, obj, hdrObj = {}) {
     const body = JSON.stringify(obj);
+    const hdrMap = new Map(Object.entries({ 'content-type': 'application/json; charset=utf-8', ...hdrObj }).map(([k, v]) => [k.toLowerCase(), v]));
     return {
       ok: status >= 200 && status < 300,
       status,
+      headers: { get: (k) => hdrMap.get(String(k).toLowerCase()) || null },
       text: async () => body,
       arrayBuffer: async () => Buffer.from(body, 'utf8'),
+    };
+  }
+
+  function htmlRes(status, html) {
+    const hdrMap = new Map([['content-type', 'text/html; charset=utf-8']]);
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: (k) => hdrMap.get(String(k).toLowerCase()) || null },
+      text: async () => html,
+      arrayBuffer: async () => Buffer.from(html, 'utf8'),
     };
   }
 
@@ -251,6 +266,10 @@ function createGitDataMockApi() {
     const bodyObj = init.body ? JSON.parse(init.body) : null;
 
     if (pathname === '/user' && method === 'GET') {
+      if (rejectUserAuthOnce) {
+        rejectUserAuthOnce = false;
+        return jsonRes(401, { message: 'Bad credentials' });
+      }
       return jsonRes(200, { login: 'testuser', name: 'Test User' });
     }
 
@@ -356,6 +375,14 @@ function createGitDataMockApi() {
       if (metrics.blobCreateDelayMs > 0) {
         await new Promise((r) => setTimeout(r, metrics.blobCreateDelayMs));
       }
+      if (injectedBlobErrors.length > 0) {
+        const nextErr = injectedBlobErrors.shift();
+        metrics.inFlightBlobCreates -= 1;
+        if (nextErr.type === 'html400') {
+          return htmlRes(400, '<html><head><title>Bad request · GitHub</title></head><body>slow body</body></html>');
+        }
+        return jsonRes(nextErr.status, { message: nextErr.message }, nextErr.headers || {});
+      }
       const buf = Buffer.from(bodyObj.content, bodyObj.encoding === 'base64' ? 'base64' : 'utf8');
       const sha = makeSha('blob', buf);
       blobs.set(sha, buf);
@@ -437,6 +464,12 @@ function createGitDataMockApi() {
     setBeforeNextRefPatchHook: (fn) => {
       beforeNextRefPatchHook = fn;
     },
+    pushBlobTransientErrors: (errs) => {
+      injectedBlobErrors.push(...errs);
+    },
+    setRejectUserAuthOnce: (v) => {
+      rejectUserAuthOnce = Boolean(v);
+    },
     resetMetrics: () => {
       metrics.commitCount = 0;
       metrics.blobCreateCount = 0;
@@ -459,6 +492,8 @@ async function runTests() {
     fetchImpl: mockApi.fetchImpl,
     chunkBytes: 128 * 1024, // 128 KB chunks to exercise chunking on medium blobs too
     concurrency: 4,
+    uploadConcurrency: 2,
+    retryBaseDelayMs: 10,
     maxDeltasPerBase: 3, // Small threshold to test automatic compaction cleanly
   });
 
@@ -477,9 +512,9 @@ async function runTests() {
     syncDeletes: true,
   };
 
-  // Create 3 isolated mock machines: Shinji (Chinese username!), HEYTEA (ASCII username!), and FreshMachineC
+  // Create 3 isolated mock machines: Shinji (Chinese username!), PeerAscii (distinct from host username!), and FreshMachineC
   const machShinji = createMockAntigravityDir(path.join('Users', '碇真嗣', '.gemini', 'antigravity'));
-  const machHeytea = createMockAntigravityDir(path.join('Users', 'HEYTEA', '.gemini', 'antigravity'));
+  const machHeytea = createMockAntigravityDir(path.join('Users', 'PEER_ASCII_USER', '.gemini', 'antigravity'));
   const machC = createMockAntigravityDir(path.join('Users', 'MachineC', '.gemini', 'antigravity'));
 
   const cfgShinji = { ...baseCfg, deviceName: '家里电脑(碇真嗣)', dataDir: machShinji.dir };
@@ -697,7 +732,7 @@ async function runTests() {
           pbStringField(6, `Get-Item "${machHeytea.dir}\\brain\\conv-1\\report.html"`),
           pbMessageField(
             3,
-            pbStringField(1, `file:///c%3A/Users/HEYTEA/.gemini/antigravity/brain/conv-1/report.html`)
+            pbStringField(1, `file:///c%3A/Users/PEER_ASCII_USER/.gemini/antigravity/brain/conv-1/report.html`)
           ),
         ])
       );
@@ -708,7 +743,7 @@ async function runTests() {
         .run(pbVarintField(1, 4), nestedCmdHeytea);
       heyteaDb.close();
 
-      const bigHtmlHeytea = `<html><body>${'<!-- pad -->'.repeat(6000)}<a href="file:///C:/Users/HEYTEA/.gemini/antigravity/brain/conv-1/demo.mp4">vid</a></body></html>`;
+      const bigHtmlHeytea = `<html><body>${'<!-- pad -->'.repeat(6000)}<a href="file:///C:/Users/PEER_ASCII_USER/.gemini/antigravity/brain/conv-1/demo.mp4">vid</a></body></html>`;
       assert.ok(Buffer.byteLength(bigHtmlHeytea, 'utf8') > 64 * 1024);
       const t3 = '2026-12-12T08:10:00.000Z';
       const ts3 = new Date(t3);
@@ -729,7 +764,7 @@ async function runTests() {
       const shinjiStep4 = readStepsMap(machShinji.dir, 'conv-1').get(4).payload;
       assert.equal(isValidProtobufWire(shinjiStep4), true, '跨用户名增量重写后的嵌套 Protobuf 必须 100% 合法');
       const step4Utf8 = shinjiStep4.toString('utf8');
-      assert.ok(!step4Utf8.includes('HEYTEA'), '增量重写后不应残留 HEYTEA');
+      assert.ok(!step4Utf8.includes('PEER_ASCII_USER'), '增量重写后不应残留源端用户名 PEER_ASCII_USER');
       assert.ok(step4Utf8.includes(`${machShinji.dir}\\brain\\conv-1\\report.html`));
       assert.ok(
         step4Utf8.includes(`${shinjiUriPrefix}/brain/conv-1/report.html`),
@@ -737,7 +772,7 @@ async function runTests() {
       );
 
       const shinjiHtml = fs.readFileSync(path.join(machShinji.dir, 'brain', 'conv-1', 'report.html'), 'utf8');
-      assert.ok(!shinjiHtml.includes('HEYTEA'), 'CAS 文本 HTML 附件内路径也应重写为本机用户名');
+      assert.ok(!shinjiHtml.includes('PEER_ASCII_USER'), 'CAS 文本 HTML 附件内路径也应重写为本机用户名');
       assert.ok(shinjiHtml.includes('%E7%A2%87%E7%9C%9F%E5%97%A3'));
 
       // Verify zero phantom re-push on BOTH machines after cross-username delta sync!
@@ -1126,13 +1161,73 @@ async function runTests() {
         console.log('  (跳过 [10/10]：无本机数据目录)');
       }
     }
+    // -------------------------------------------------------------------------
+    // [11/11] v1.3.1 Upload Semaphore Bound (No CAS x Chunk Explosion!) + Transient 401/HTML-400/403 Retry + Raw 401 Detail
+    // -------------------------------------------------------------------------
+    {
+      // 11a. Verify genuine 401 on testConnection fails immediately & preserves raw GitHub message ("Bad credentials")
+      mockApi.setRejectUserAuthOnce(true);
+      let caught401 = null;
+      try {
+        await gh.testConnection(cfgShinji);
+      } catch (e) {
+        caught401 = e;
+      }
+      assert.ok(caught401, '无效 Token 调用 testConnection 应报错');
+      assert.equal(caught401.status, 401);
+      assert.ok(
+        caught401.message.includes('Bad credentials'),
+        `401 错误提示必须保留 GitHub 原始 message，实际: ${caught401.message}`
+      );
+
+      // 11b. Create a conversation with 4 multi-chunk CAS files (> 260KB each -> 3 chunks each = 12 chunks!)
+      //      AND inject transient mid-upload 401 + GitHub edge HTML 400 + 403 secondary rate limit!
+      const t11 = '2026-12-14T09:00:00.000Z';
+      createRealSchemaConversation(machShinji.dir, {
+        id: 'conv-v131-resilience',
+        title: 'v1.3.1 并发限流与瞬态重试测试',
+        stepCount: 2,
+        lastModifiedTime: t11,
+        stepsData: [
+          { idx: 0, payload: pbStringField(1, 'resilience step 0') },
+          { idx: 1, payload: pbStringField(1, 'resilience step 1') },
+        ],
+        brainFiles: {
+          'vid1.mp4': crypto.randomBytes(280 * 1024),
+          'vid2.mp4': crypto.randomBytes(280 * 1024),
+          'vid3.mp4': crypto.randomBytes(280 * 1024),
+          'vid4.mp4': crypto.randomBytes(280 * 1024),
+        },
+      });
+
+      mockApi.resetMetrics();
+      mockApi.metrics.blobCreateDelayMs = 15;
+      mockApi.pushBlobTransientErrors([
+        { status: 401, message: 'Transient gateway auth reset' },
+        { type: 'html400' },
+        { status: 403, message: 'You have exceeded a secondary rate limit', headers: { 'retry-after': '0' } },
+      ]);
+
+      const res11 = await gh.syncWithCloud(cfgShinji);
+      mockApi.metrics.blobCreateDelayMs = 0;
+
+      assert.equal(res11.stats.errors.length, 0, `瞬态 401 / HTML 400 / 403 次级限流均应自动重试自愈，实际错误: ${res11.stats.errors.join('; ')}`);
+      assert.equal(res11.stats.pushed, 1);
+      assert.equal(res11.stats.casUploaded, 4);
+      assert.equal(
+        mockApi.metrics.maxConcurrentBlobCreates,
+        2,
+        `即使 4 个多分片大附件并发上传，全局并发信号量必须严格限制在 uploadConcurrency=2，实际 ${mockApi.metrics.maxConcurrentBlobCreates}`
+      );
+      console.log('  ✓ [11/11] v1.3.1 全局上传并发信号量 (严格<=2) + 瞬态 401 / HTML-400 / 403 限流自动重试 + 原始 401 诊断保留通过');
+    }
   } finally {
     fs.rmSync(machShinji.root, { recursive: true, force: true });
     fs.rmSync(machHeytea.root, { recursive: true, force: true });
     fs.rmSync(machC.root, { recursive: true, force: true });
   }
 
-  console.log('\n🎉 v1.3.0 全部 10 项增量同步、CAS 去重、并发原子提交与真实数据库验证通过！');
+  console.log('\n🎉 v1.3.1 全部 11 项增量同步、CAS 去重、并发限流与瞬态重试验证通过！');
 }
 
 runTests().catch((err) => {
