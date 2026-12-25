@@ -50,7 +50,13 @@ function loadConvSyncMeta(dataDir, scopeKey, conversationId) {
   try {
     if (!fs.existsSync(p)) return null;
     const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
-    if (!parsed || parsed.scopeKey !== scopeKey) return null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.version === 2 && parsed.scopes && typeof parsed.scopes === 'object') {
+      const entry = parsed.scopes[scopeKey];
+      return entry && typeof entry === 'object' ? entry : null;
+    }
+    // Backward compatibility with legacy v1 single-scope format
+    if (parsed.scopeKey !== scopeKey) return null;
     return parsed;
   } catch {
     return null;
@@ -63,22 +69,62 @@ function saveConvSyncMeta(dataDir, scopeKey, conversationId, meta) {
   fs.mkdirSync(dir, { recursive: true });
   const p = getRowStateFilePath(dataDir, conversationId);
   const tmp = `${p}.tmp`;
-  const payload = {
+
+  let scopes = {};
+  try {
+    if (fs.existsSync(p)) {
+      const existing = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (existing && typeof existing === 'object') {
+        if (existing.version === 2 && existing.scopes && typeof existing.scopes === 'object') {
+          scopes = { ...existing.scopes };
+        } else if (existing.scopeKey) {
+          // Migrate legacy v1 entry into scopes map so both scopes coexist
+          scopes[existing.scopeKey] = existing;
+        }
+      }
+    }
+  } catch {}
+
+  scopes[scopeKey] = {
     version: 1,
     scopeKey,
     conversationId,
     updatedAt: Date.now(),
     ...meta,
   };
+
+  const payload = {
+    version: 2,
+    conversationId,
+    updatedAt: Date.now(),
+    scopes,
+  };
   fs.writeFileSync(tmp, JSON.stringify(payload), 'utf8');
   fs.renameSync(tmp, p);
 }
 
-function deleteConvSyncMeta(dataDir, conversationId) {
+function deleteConvSyncMeta(dataDir, conversationId, scopeKey = null) {
   if (!dataDir || !conversationId) return;
   const p = getRowStateFilePath(dataDir, conversationId);
   try {
-    if (fs.existsSync(p)) fs.unlinkSync(p);
+    if (!fs.existsSync(p)) return;
+    if (scopeKey) {
+      const existing = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (existing && existing.version === 2 && existing.scopes && typeof existing.scopes === 'object') {
+        if (!(scopeKey in existing.scopes)) return;
+        delete existing.scopes[scopeKey];
+        if (Object.keys(existing.scopes).length > 0) {
+          const tmp = `${p}.tmp`;
+          existing.updatedAt = Date.now();
+          fs.writeFileSync(tmp, JSON.stringify(existing), 'utf8');
+          fs.renameSync(tmp, p);
+          return;
+        }
+      } else if (existing && existing.scopeKey && existing.scopeKey !== scopeKey) {
+        return;
+      }
+    }
+    fs.unlinkSync(p);
   } catch {}
 }
 

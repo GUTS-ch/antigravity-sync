@@ -2,6 +2,7 @@ const state = {
   config: null,
   status: null,
   githubStatus: null,
+  nasStatus: null,
   peers: [],
   manifest: [],
   embeddedRelayRunning: false,
@@ -60,10 +61,12 @@ function switchTab(tabName) {
 
 function updateSyncAllButton() {
   const online = Boolean(state.status && state.status.running);
+  const nasReady = Boolean(state.nasStatus && state.nasStatus.configured);
+  const nasSyncing = Boolean(state.nasStatus && state.nasStatus.syncing);
   const ghReady = Boolean(state.githubStatus && state.githubStatus.configured);
   const ghSyncing = Boolean(state.githubStatus && state.githubStatus.syncing);
-  $('btnSyncAll').disabled = (!online || state.peers.length === 0) && !ghReady;
-  if (ghSyncing) {
+  $('btnSyncAll').disabled = (!online || state.peers.length === 0) && !nasReady && !ghReady;
+  if (ghSyncing || nasSyncing) {
     $('btnSyncAll').disabled = true;
   }
 }
@@ -72,6 +75,7 @@ function renderStatus() {
   const s = state.status;
   const cfg = state.config;
   const gh = state.githubStatus;
+  const nas = state.nasStatus;
   const online = Boolean(s && s.running);
 
   $('statusDot').className = `dot ${online ? 'online' : 'offline'}`;
@@ -82,11 +86,64 @@ function renderStatus() {
 
   $('infoDeviceName').textContent = (s && s.deviceName) || (cfg && cfg.deviceName) || '-';
   $('infoLocalIp').textContent = online ? `${s.localIp}:${s.listenPort}` : '-';
+  $('infoNasState').textContent = !nas || !nas.enabled ? '未启用' : nas.syncing ? '同步中...' : nas.configured ? '已就绪' : '待配置';
   $('infoGithubState').textContent = !gh || !gh.enabled ? '未启用' : gh.syncing ? '同步中...' : gh.configured ? '已就绪' : '待配置';
   $('infoRelayState').textContent = !s || !s.relayUrl ? '未启用' : s.relayConnected ? '已连接' : '连接中...';
   $('infoAutoSync').textContent = cfg && cfg.autoSyncOnOnline ? '上线同步1次' : '按需手动';
 
   $('quickLoginCard').classList.toggle('hidden', online);
+  updateSyncAllButton();
+}
+
+function renderNasCard() {
+  const nas = state.nasStatus;
+  const badge = $('nasCardBadge');
+  const meta = $('nasCardMeta');
+  const btnSync = $('btnNasSyncNow');
+  const btnDiff = $('btnNasDiff');
+  const btnSettings = $('btnGotoNasSettings');
+
+  if (nas && nas.configured) {
+    const modeLabel =
+      nas.lastEndpointMode === 'lan'
+        ? '局域网直连'
+        : nas.lastEndpointMode === 'wan'
+          ? '外网线路'
+          : '自动择优';
+    badge.textContent = nas.syncing ? '同步中...' : `已就绪 · ${modeLabel}`;
+    badge.className = 'tag tag-nas ready';
+    $('nasCardDesc').textContent = '局域网优先千兆直连、外出自动切换外网线路；全程 AES-256-GCM 端到端加密。';
+    meta.classList.remove('hidden');
+    const routeText =
+      nas.lastEndpointMode === 'lan'
+        ? `局域网 (${nas.lanUrl})`
+        : nas.lastEndpointMode === 'wan'
+          ? `外网 (${nas.wanUrl})`
+          : nas.lanUrl && nas.wanUrl
+            ? `双线自动 (${nas.lanUrl} / ${nas.wanUrl})`
+            : nas.lanUrl || nas.wanUrl || '-';
+    $('nasMetaRoute').textContent = routeText;
+    $('nasMetaCount').textContent = String(nas.lastCloudCount || 0);
+    $('nasMetaLastSync').textContent = nas.lastSyncAt ? formatTime(nas.lastSyncAt) : '尚未同步';
+
+    btnSync.classList.remove('hidden');
+    btnSync.disabled = Boolean(nas.syncing);
+    btnSync.textContent = nas.syncing ? '⏳ NAS 同步中...' : '🏠 立即 NAS 同步';
+    btnDiff.classList.remove('hidden');
+    btnDiff.disabled = Boolean(nas.syncing);
+    btnSettings.textContent = '⚙️ 设置';
+  } else {
+    badge.textContent = nas && nas.enabled ? '信息不完整' : '未配置';
+    badge.className = 'tag tag-nas';
+    $('nasCardDesc').textContent =
+      '局域网千兆直连 + 外网自动无缝切换，无 Base64 膨胀与限流，全量端到端加密。';
+    meta.classList.add('hidden');
+    btnSync.classList.add('hidden');
+    btnDiff.classList.add('hidden');
+    btnSettings.textContent = '⚙️ 配置 NAS 云盘';
+  }
+
+  refreshDiffSelectOptions();
   updateSyncAllButton();
 }
 
@@ -133,6 +190,13 @@ function refreshDiffSelectOptions() {
   const prevVal = select.value;
   select.innerHTML = '<option value="">仅查看本机对话</option>';
 
+  if (state.nasStatus && state.nasStatus.configured) {
+    const opt = document.createElement('option');
+    opt.value = 'nas-cloud';
+    opt.textContent = '🏠 NAS 私有云盘';
+    select.appendChild(opt);
+  }
+
   if (state.githubStatus && state.githubStatus.configured) {
     const opt = document.createElement('option');
     opt.value = 'github-cloud';
@@ -147,7 +211,9 @@ function refreshDiffSelectOptions() {
     select.appendChild(opt);
   }
 
-  if (prevVal === 'github-cloud' && state.githubStatus?.configured) {
+  if (prevVal === 'nas-cloud' && state.nasStatus?.configured) {
+    select.value = prevVal;
+  } else if (prevVal === 'github-cloud' && state.githubStatus?.configured) {
     select.value = prevVal;
   } else if (state.peers.some((p) => p.deviceId === prevVal)) {
     select.value = prevVal;
@@ -226,7 +292,12 @@ function renderConversations() {
 
   if (state.diffPlan && state.selectedDiffPeerId) {
     const { summary, mergedView, massDeleteBlocked } = state.diffPlan;
-    const label = state.selectedDiffPeerId === 'github-cloud' ? 'GitHub 云端差异对比' : '对端差异对比';
+    const label =
+      state.selectedDiffPeerId === 'nas-cloud'
+        ? 'NAS 私有云盘差异对比'
+        : state.selectedDiffPeerId === 'github-cloud'
+          ? 'GitHub 云端差异对比'
+          : '对端差异对比';
     const statParts = [
       `待推送 ${summary.pushCount || 0}`,
       `待拉取 ${summary.pullCount || 0}`,
@@ -330,6 +401,12 @@ function populateSettings(cfg) {
   $('cfgSyncKey').value = cfg.syncKey || '';
   $('cfgDeviceName').value = cfg.deviceName || '';
 
+  $('cfgNasEnabled').checked = Boolean(cfg.nasEnabled);
+  $('cfgNasLanUrl').value = cfg.nasLanUrl || '';
+  $('cfgNasWanUrl').value = cfg.nasWanUrl || '';
+  $('cfgNasToken').value = cfg.nasToken || '';
+  $('cfgNasAutoSync').checked = Boolean(cfg.nasAutoSyncOnStart);
+
   $('cfgGithubEnabled').checked = Boolean(cfg.githubEnabled);
   $('cfgGithubToken').value = cfg.githubToken || '';
   $('cfgGithubRepo').value = cfg.githubRepo || '';
@@ -349,6 +426,14 @@ function populateSettings(cfg) {
   $('quickAccountId').value = cfg.accountId || '';
   $('quickSyncKey').value = cfg.syncKey || '';
   $('quickDeviceName').value = cfg.deviceName || '';
+}
+
+function showNasTestResult(type, text) {
+  const el = $('nasTestResult');
+  el.classList.remove('hidden', 'warn', 'error');
+  if (type === 'warn') el.classList.add('warn');
+  if (type === 'error') el.classList.add('error');
+  el.textContent = text;
 }
 
 function showGithubTestResult(type, text) {
@@ -373,6 +458,7 @@ async function init() {
   state.config = initData.config;
   state.status = initData.status;
   state.githubStatus = initData.githubStatus;
+  state.nasStatus = initData.nasStatus;
   state.peers = initData.peers || [];
   state.manifest = initData.manifest || [];
   state.embeddedRelayRunning = Boolean(initData.embeddedRelayRunning);
@@ -380,6 +466,7 @@ async function init() {
   populateSettings(state.config);
   updateRelayButton();
   renderStatus();
+  renderNasCard();
   renderGithubCard();
   renderPeers();
   renderConversations();
@@ -398,15 +485,89 @@ async function init() {
       state.config = res.config;
       state.status = res.status;
       state.githubStatus = res.githubStatus;
+      state.nasStatus = res.nasStatus;
       state.peers = res.peers;
       state.manifest = res.manifest;
       populateSettings(state.config);
       renderStatus();
+      renderNasCard();
       renderGithubCard();
       renderPeers();
       renderConversations();
     } catch (err) {
       alert(`上线失败: ${err.message}`);
+    }
+  });
+
+  // Private NAS Cloud Card actions
+  $('btnGotoNasSettings').addEventListener('click', () => {
+    switchTab('settings');
+    $('cfgNasLanUrl').focus();
+  });
+
+  $('btnNasSyncNow').addEventListener('click', async () => {
+    try {
+      await window.agySync.nasSyncNow();
+    } catch (err) {
+      appendLog({ ts: Date.now(), level: 'error', message: `NAS 云盘同步失败: ${err.message}` });
+      alert(`NAS 云盘同步失败: ${err.message}`);
+    }
+  });
+
+  $('btnNasDiff').addEventListener('click', async () => {
+    $('diffPeerSelect').value = 'nas-cloud';
+    switchTab('conversations');
+    await loadDiffForPeer('nas-cloud');
+  });
+
+  // NAS Settings connection test
+  $('btnTestNas').addEventListener('click', async () => {
+    const btn = $('btnTestNas');
+    btn.disabled = true;
+    btn.textContent = '⏳ 检测中...';
+    try {
+      const res = await window.agySync.nasTestConnection({
+        nasLanUrl: $('cfgNasLanUrl').value.trim(),
+        nasWanUrl: $('cfgNasWanUrl').value.trim(),
+        nasToken: $('cfgNasToken').value.trim(),
+      });
+      if (!res.lan.configured && !res.wan.configured) {
+        showNasTestResult('error', '请至少填写一个局域网地址或外网地址');
+        return;
+      }
+      const lines = [];
+      if (res.lan.configured) {
+        lines.push(
+          res.lan.ok
+            ? `✓ 局域网可用 (${res.lan.url}, ${res.lan.latencyMs}ms)`
+            : `✗ 局域网不可达 (${res.lan.error})`
+        );
+      }
+      if (res.wan.configured) {
+        lines.push(
+          res.wan.ok
+            ? `✓ 外网可用 (${res.wan.url}, ${res.wan.latencyMs}ms)`
+            : `✗ 外网不可达 (${res.wan.error})`
+        );
+      }
+      if (res.diskFreeBytes !== null && res.diskFreeBytes !== undefined) {
+        lines.push(`剩余空间：${formatBytes(res.diskFreeBytes)}`);
+      }
+      if (res.vaultId) {
+        lines.push(`VaultID：${res.vaultId.slice(0, 8)}...`);
+      }
+      if (res.activeMode) {
+        const bothConfigured = res.lan.configured && res.wan.configured;
+        const partialWarn = bothConfigured && (!res.lan.ok || !res.wan.ok);
+        showNasTestResult(partialWarn ? 'warn' : 'ok', lines.join(' ｜ '));
+      } else {
+        showNasTestResult('error', lines.join(' ｜ '));
+      }
+    } catch (err) {
+      showNasTestResult('error', `✗ 测试失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '🔍 测试 NAS 连接';
     }
   });
 
@@ -497,6 +658,11 @@ async function init() {
       accountId: $('cfgAccountId').value.trim(),
       syncKey: $('cfgSyncKey').value,
       deviceName: $('cfgDeviceName').value.trim(),
+      nasEnabled: $('cfgNasEnabled').checked,
+      nasLanUrl: $('cfgNasLanUrl').value.trim(),
+      nasWanUrl: $('cfgNasWanUrl').value.trim(),
+      nasToken: $('cfgNasToken').value.trim(),
+      nasAutoSyncOnStart: $('cfgNasAutoSync').checked,
       githubEnabled: $('cfgGithubEnabled').checked,
       githubToken: $('cfgGithubToken').value.trim(),
       githubRepo: $('cfgGithubRepo').value.trim(),
@@ -517,9 +683,11 @@ async function init() {
       state.config = res.config;
       state.status = res.status;
       state.githubStatus = res.githubStatus;
+      state.nasStatus = res.nasStatus;
       state.peers = res.peers;
       state.manifest = res.manifest;
       renderStatus();
+      renderNasCard();
       renderGithubCard();
       renderPeers();
       renderConversations();
@@ -615,6 +783,12 @@ async function init() {
   window.agySync.onStatusChanged((status) => {
     state.status = status;
     renderStatus();
+  });
+
+  window.agySync.onNasStatusChanged((nasStatus) => {
+    state.nasStatus = nasStatus;
+    renderStatus();
+    renderNasCard();
   });
 
   window.agySync.onGithubStatusChanged((ghStatus) => {

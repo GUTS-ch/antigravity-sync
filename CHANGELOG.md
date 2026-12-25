@@ -1,5 +1,18 @@
 # Changelog
 
+## [v1.4.0] - 2026-12-24
+### Added
+- **私有 NAS 云盘同步引擎（`NasCloudSync`）** (`src/core/nasSync.js`, `src/main.js`, `src/preload.js`, `src/renderer/`)：
+  - 新增「🏠 私有 NAS 云盘同步」主卡片、设置区块、差异对比选项、系统托盘快捷菜单与连接测试（独立显示局域网/外网延迟、剩余空间与 VaultID）。
+  - **双地址智能择优**：支持同时配置局域网地址（自动绕过系统/FlClash 代理，千兆直连优先）与外网地址（外出/公司自动无缝回退，若局域网返回 `401` 鉴权错误则直接提示不掩盖）。
+  - **全量复用 v1.3 核心能力**：纯二进制流直传（无 Base64 +33% 膨胀）、默认 `8 MB` 分片 + 4 路并发、SQLite 7 表行级增量（`AGYD`）、`>64 KB` 大附件 CAS 去重与本地磁盘复用、Protobuf 跨用户名安全路径重写、双向同步删除墓碑与防误删熔断保护。
+- **零依赖 NAS Vault Docker 服务端** (`nas-server/`)：
+  - 仅依赖 Node.js 内置模块，流式直写临时文件并原子 `fs.renameSync` 落盘，支持 `mem_limit: 128m` 低内存部署到 `iStoreOS` / 软路由；按命名空间串行化提交 `manifest.enc` 并提供乐观锁（`409 Conflict` 自动合并重试）。
+  - 严格鉴权（恒定时间 `Bearer ACCESS_TOKEN` 校验）、命名空间与对象路径穿越防护、持久化 `.vault_id` 确保内外网共享同一账本。
+  - 附带 `Dockerfile`、`docker-compose.yml` 与中文部署说明（含 Nginx/FRP 反代配置要点）。
+- **多作用域行级增量基线隔离** (`src/core/rowDigestStore.js`)：
+  - `.agy_sync_rows/<id>.json` 升级为 v2 多作用域格式（向下兼容 v1），支持同时启用「私有 NAS 云盘」和「GitHub 私有仓库」而互不覆盖行级增量基线。
+
 ## [v1.3.1] - 2026-12-14
 ### Fixed
 - **修复低上行带宽下上传超大对话（100+ MB）易触发 GitHub 边缘断连、瞬态 401 / HTML 400 导致整条对话失败的问题** (`src/core/githubSync.js`)：

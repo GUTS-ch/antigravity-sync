@@ -728,3 +728,23 @@ select:focus {
   background: rgba(239, 68, 68, 0.18);
   color: #fca5a5;
 }
+
+/* v1.4 Private NAS Cloud Vault Card */
+.nas-cloud-card {
+  border-color: rgba(16, 185, 129, 0.42);
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.12), rgba(20, 184, 166, 0.08));
+}
+
+.tag-nas {
+  background: rgba(20, 184, 166, 0.2);
+  color: #5eead4;
+}
+
+.tag-nas.ready {
+  background: rgba(16, 185, 129, 0.2);
+  color: #6ee7b7;
+}
+
+.card-highlight-nas {
+  border-color: rgba(16, 185, 129, 0.42);
+}

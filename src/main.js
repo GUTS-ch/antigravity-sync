@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const { loadConfig, saveConfig } = require('./configStore');
 const { SyncNode } = require('./core/syncNode');
 const { GitHubCloudSync } = require('./core/githubSync');
+const { NasCloudSync } = require('./core/nasSync');
 const { repairLocalDataDirPaths } = require('./core/pathRewriter');
 const { createRelayServer } = require('../relay-server/server');
 
@@ -14,6 +15,8 @@ let syncNode = null;
 let embeddedRelay = null;
 let githubCloud = null;
 let githubSyncing = false;
+let nasCloud = null;
+let nasSyncing = false;
 
 function createAppIcon() {
   const iconPng = path.join(__dirname, '..', 'build', 'icon.png');
@@ -75,6 +78,33 @@ function getGithubStatus(cfg = loadConfig()) {
   };
 }
 
+function isNasConfigured(cfg) {
+  return Boolean(
+    cfg &&
+      cfg.nasEnabled &&
+      ((cfg.nasLanUrl && cfg.nasLanUrl.trim()) || (cfg.nasWanUrl && cfg.nasWanUrl.trim())) &&
+      cfg.nasToken &&
+      cfg.nasToken.trim() &&
+      cfg.accountId &&
+      cfg.syncKey
+  );
+}
+
+function getNasStatus(cfg = loadConfig()) {
+  return {
+    enabled: Boolean(cfg.nasEnabled),
+    configured: isNasConfigured(cfg),
+    lanUrl: cfg.nasLanUrl || '',
+    wanUrl: cfg.nasWanUrl || '',
+    syncing: nasSyncing,
+    lastSyncAt: cfg.nasLastSyncAt || 0,
+    lastCloudCount: cfg.nasLastCloudCount || 0,
+    lastEndpointMode: cfg.nasLastEndpointMode || '',
+    lastVaultId: cfg.nasLastVaultId || '',
+    autoSyncOnStart: Boolean(cfg.nasAutoSyncOnStart),
+  };
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1080,
@@ -111,9 +141,13 @@ function createTray() {
     const cfg = loadConfig();
     const peers = syncNode ? syncNode.getOnlinePeers() : [];
     const ghReady = isGithubConfigured(cfg);
+    const nasReady = isNasConfigured(cfg);
+    const statusNotes = [`${peers.length} 台在线`];
+    if (nasReady) statusNotes.push('NAS 已就绪');
+    if (ghReady) statusNotes.push('GitHub 云端已就绪');
     const menu = Menu.buildFromTemplate([
       {
-        label: `打开主界面 (${peers.length} 台在线${ghReady ? ' · GitHub 云端已就绪' : ''})`,
+        label: `打开主界面 (${statusNotes.join(' · ')})`,
         click: () => {
           if (mainWindow) {
             mainWindow.show();
@@ -123,10 +157,19 @@ function createTray() {
       },
       {
         label: '一键全部同步',
-        enabled: Boolean((syncNode && syncNode.running && peers.length > 0) || ghReady),
+        enabled: Boolean((syncNode && syncNode.running && peers.length > 0) || nasReady || ghReady),
         click: async () => {
           try {
             await runSyncAll();
+          } catch {}
+        },
+      },
+      {
+        label: '立即与 NAS 云盘同步',
+        enabled: nasReady && !nasSyncing,
+        click: async () => {
+          try {
+            await runNasSyncNow();
           } catch {}
         },
       },
@@ -215,16 +258,75 @@ async function runGithubSyncNow() {
   }
 }
 
+async function runNasSyncNow() {
+  const cfg = loadConfig();
+  if (!isNasConfigured(cfg)) {
+    throw new Error('请先在「账号与设置」中填写同步账号、同步密钥以及 NAS 地址与 Access Token');
+  }
+  if (nasSyncing) {
+    throw new Error('NAS 私有云盘正在同步中，请稍候');
+  }
+
+  nasSyncing = true;
+  sendToRenderer('nas-status-changed', getNasStatus(cfg));
+  refreshTrayMenu();
+
+  try {
+    const { stats, cloudCount, endpointMode, vaultId } = await nasCloud.syncWithCloud(cfg, {
+      onProgress: (prog) => sendToRenderer('sync-progress', prog),
+      onLog: (level, message) => sendToRenderer('log', { ts: Date.now(), level, message }),
+    });
+
+    const updatedCfg = saveConfig({
+      nasLastSyncAt: Date.now(),
+      nasLastCloudCount: cloudCount,
+      nasLastEndpointMode: endpointMode || '',
+      nasLastVaultId: vaultId || '',
+    });
+
+    if (syncNode) {
+      sendToRenderer('local-changed', syncNode.getLocalManifest());
+    }
+    sendToRenderer('sync-complete', stats);
+    sendToRenderer('nas-status-changed', getNasStatus(updatedCfg));
+
+    if (
+      Notification.isSupported() &&
+      (stats.pulled > 0 || stats.pushed > 0 || stats.deletedRemote > 0 || stats.deletedLocal > 0)
+    ) {
+      const segs = [`拉取 ${stats.pulled}`, `推送 ${stats.pushed}`];
+      if (stats.deletedRemote > 0) segs.push(`删云端 ${stats.deletedRemote}`);
+      if (stats.deletedLocal > 0) segs.push(`删本机 ${stats.deletedLocal}`);
+      const modeLabel = endpointMode === 'lan' ? '局域网直连' : '外网线路';
+      new Notification({
+        title: `Antigravity NAS 云盘同步完成 (${modeLabel})`,
+        body: `${segs.join(' · ')}，NAS 共 ${cloudCount} 个对话`,
+      }).show();
+    }
+
+    return stats;
+  } finally {
+    nasSyncing = false;
+    sendToRenderer('nas-status-changed', getNasStatus());
+    refreshTrayMenu();
+  }
+}
+
 async function runSyncAll() {
   const cfg = loadConfig();
   const peers = syncNode ? syncNode.getOnlinePeers() : [];
+  const nasReady = isNasConfigured(cfg);
   const ghReady = isGithubConfigured(cfg);
 
-  if (peers.length === 0 && !ghReady) {
-    throw new Error('当前既未检测到同账号在线终端，也未启用 GitHub 私有仓库同步');
+  if (peers.length === 0 && !nasReady && !ghReady) {
+    throw new Error('当前既未检测到同账号在线终端，也未启用 NAS 私有云盘或 GitHub 私有仓库同步');
   }
 
   const results = [];
+  if (nasReady) {
+    const nasStats = await runNasSyncNow();
+    results.push(nasStats);
+  }
   if (ghReady) {
     const ghStats = await runGithubSyncNow();
     results.push(ghStats);
@@ -239,6 +341,7 @@ async function runSyncAll() {
 function initSyncNode() {
   const cfg = loadConfig();
   githubCloud = new GitHubCloudSync();
+  nasCloud = new NasCloudSync();
   syncNode = new SyncNode(cfg);
 
   syncNode.on('peers-updated', (peers) => {
@@ -293,13 +396,26 @@ function initSyncNode() {
     });
   }
 
-  // Optional single-shot GitHub Cloud sync on app startup
-  if (isGithubConfigured(cfg) && cfg.githubAutoSyncOnStart) {
-    setTimeout(() => {
-      runGithubSyncNow().catch((err) => {
-        sendToRenderer('log', { ts: Date.now(), level: 'warn', message: `启动自动云端同步失败: ${err.message}` });
-      });
-    }, 2500);
+  // Optional single-shot cloud sync on app startup (sequential to avoid overlapping DB writes)
+  const autoRunNas = isNasConfigured(cfg) && cfg.nasAutoSyncOnStart;
+  const autoRunGh = isGithubConfigured(cfg) && cfg.githubAutoSyncOnStart;
+  if (autoRunNas || autoRunGh) {
+    setTimeout(async () => {
+      if (autoRunNas) {
+        try {
+          await runNasSyncNow();
+        } catch (err) {
+          sendToRenderer('log', { ts: Date.now(), level: 'warn', message: `启动自动 NAS 同步失败: ${err.message}` });
+        }
+      }
+      if (autoRunGh) {
+        try {
+          await runGithubSyncNow();
+        } catch (err) {
+          sendToRenderer('log', { ts: Date.now(), level: 'warn', message: `启动自动云端同步失败: ${err.message}` });
+        }
+      }
+    }, 2000);
   }
 }
 
@@ -315,6 +431,7 @@ function registerIpcHandlers() {
       peers,
       manifest,
       githubStatus: getGithubStatus(config),
+      nasStatus: getNasStatus(config),
       embeddedRelayRunning: Boolean(embeddedRelay),
     };
   });
@@ -335,7 +452,9 @@ function registerIpcHandlers() {
     }
     await syncNode.start(saved);
     const ghStatus = getGithubStatus(saved);
+    const nasStatus = getNasStatus(saved);
     sendToRenderer('github-status-changed', ghStatus);
+    sendToRenderer('nas-status-changed', nasStatus);
     refreshTrayMenu();
     return {
       config: saved,
@@ -343,6 +462,7 @@ function registerIpcHandlers() {
       peers: syncNode.getOnlinePeers(),
       manifest: syncNode.getLocalManifest(),
       githubStatus: ghStatus,
+      nasStatus,
     };
   });
 
@@ -358,6 +478,9 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('preview-diff', async (_evt, peerId) => {
+    if (peerId === 'nas-cloud') {
+      return await nasCloud.previewCloudDiff(loadConfig());
+    }
     if (peerId === 'github-cloud') {
       return await githubCloud.previewCloudDiff(loadConfig());
     }
@@ -365,6 +488,9 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('sync-peer', async (_evt, peerId) => {
+    if (peerId === 'nas-cloud') {
+      return await runNasSyncNow();
+    }
     if (peerId === 'github-cloud') {
       return await runGithubSyncNow();
     }
@@ -373,6 +499,19 @@ function registerIpcHandlers() {
 
   ipcMain.handle('sync-all', async () => {
     return await runSyncAll();
+  });
+
+  ipcMain.handle('nas-test-connection', async (_evt, partialCfg) => {
+    const merged = { ...loadConfig(), ...(partialCfg || {}) };
+    return await nasCloud.testConnection(merged);
+  });
+
+  ipcMain.handle('nas-preview-diff', async () => {
+    return await nasCloud.previewCloudDiff(loadConfig());
+  });
+
+  ipcMain.handle('nas-sync-now', async () => {
+    return await runNasSyncNow();
   });
 
   ipcMain.handle('github-test-connection', async (_evt, partialCfg) => {

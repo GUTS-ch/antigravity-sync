@@ -39,6 +39,15 @@ function getDefaultConfig() {
     syncDeletes: true,
     githubLastSyncAt: 0,
     githubLastCloudCount: 0,
+    nasEnabled: false,
+    nasLanUrl: '',
+    nasWanUrl: '',
+    nasToken: '',
+    nasAutoSyncOnStart: false,
+    nasLastSyncAt: 0,
+    nasLastCloudCount: 0,
+    nasLastEndpointMode: '',
+    nasLastVaultId: '',
   };
 }
 

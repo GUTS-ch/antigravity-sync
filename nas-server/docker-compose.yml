@@ -1,0 +1,15 @@
+services:
+  antigravity-nas-vault:
+    build: .
+    container_name: antigravity-nas-vault
+    restart: unless-stopped
+    mem_limit: 128m
+    ports:
+      - "19530:19530"
+    volumes:
+      - /mnt/nas/antigravity-vault:/data
+    environment:
+      - PORT=19530
+      - DATA_DIR=/data
+      - ACCESS_TOKEN=请替换为你的强访问令牌
+      - TZ=Asia/Shanghai
