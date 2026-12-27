@@ -5,12 +5,12 @@
 <h1 align="center">Antigravity Sync</h1>
 
 <p align="center">
-  <strong>多终端 Antigravity 聊天记录一键同步工具（GitHub 私有仓库加密云同步 · 同账号在线发现 · 跨用户名路径自动修复）</strong>
+  <strong>多终端 Antigravity 聊天记录一键同步工具（私有 NAS 云盘 · GitHub 私有仓库加密同步 · 同账号在线发现 · 跨用户名路径自动修复）</strong>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square&logo=windows" alt="Platform" />
-  <img src="https://img.shields.io/badge/Version-v1.4.0-3B82F6?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-v1.5.0-3B82F6?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Encryption-AES--256--GCM-10B981?style=flat-square" alt="Encryption" />
   <img src="https://img.shields.io/badge/License-MIT-8B5CF6?style=flat-square" alt="License" />
 </p>
@@ -43,8 +43,12 @@
   - 导出时使用 SQLite `VACUUM INTO` 生成一致性快照，避免 Antigravity 运行时 WAL 锁损坏数据。
   - 逐行合并 `conversation_summaries.db`（含 `conversations_fts` 全文索引与 `conversation_parents`），保留双端各自独有的历史对话。
   - 每次覆盖前自动备份至 `%USERPROFILE%\.gemini\antigravity\.sync_backups\`（自动轮转保留最近 30 份）。
-- **独立便携 `.exe` + Windows 系统托盘**
-  - 打包为免安装单文件，支持最小化到右下角系统托盘后台常驻，同步完成后弹出系统通知。
+- **极简中性双色界面与交互体验（v1.5 重构）**
+  - 采用 Antigravity 极简中性设计语言（支持深色/浅色一键切换、Windows 一体化标题栏、全线性 SVG 图标与规范圆角层级）。
+  - 非阻塞 Toast 通知与内置结构化弹窗；聊天对话页支持实时搜索、差异状态筛选与页内直达同步；设置页支持密钥明文切换、未保存修改提示与 `Ctrl+S` 快捷保存；日志页支持级别筛选与一键复制。
+- **冷启动加速 + 安装版/便携版双发行（v1.5 优化）**
+  - 首屏采用 ~10ms 快速元数据与持久化显示缓存渲染，完整 `brain/` 校验与 `scrypt` 密钥派生异步后台执行，文件监听按单对话 O(1) 增量刷新；打包自动裁剪冗余语言包（解压体积直降 52 MB）。
+  - 同时提供 **中文向导安装版（`Setup.exe`，支持自选安装路径、零解压秒启、托盘瞬时唤醒）** 与 **免安装单文件便携版（`Portable.exe`）**，支持最小化到右下角系统托盘后台常驻。
 
 ---
 
@@ -61,25 +65,28 @@ flowchart LR
 
 ## 📦 快速开始
 
-### 1. 下载便携版（推荐）
-前往本仓库的 **[Releases](../../releases)** 页面下载最新的 `Antigravity-Sync-1.4.0-Portable.exe`，无需安装 Node.js 或 Python，双击即可运行。
+### 1. 下载安装（推荐安装版）
+前往本仓库的 **[Releases](../../releases)** 页面下载最新版（均免安装 Node.js 或 Git，自动保留原有配置）：
+
+- **日常主力机推荐**：`Antigravity-Sync-1.5.0-Setup.exe` — 中文向导式安装，可自由选择任意盘符/目录安装，日常零解压秒启、托盘唤醒瞬时响应。
+- **跨机临时使用**：`Antigravity-Sync-1.5.0-Portable.exe` — 单文件免安装便携版，已裁剪冗余语言包，拷走双击即可运行。
 
 ### 1.5 部署私有 NAS 云盘服务端（可选）
-参见 [`nas-server/README.md`](./nas-server/README.md)，在 iStoreOS / 飞牛 / 群晖 Docker 中执行 `docker compose up -d --build` 即可（仅需约 30MB 内存，限制 `128m`）。然后在软件「账号与设置 → 2. 私有 NAS 云盘同步」填写局域网地址、可选外网地址和 `ACCESS_TOKEN` 即可。
+参见 [`nas-server/README.md`](./nas-server/README.md)，在 iStoreOS / 飞牛 / 群晖 Docker 中执行 `docker compose up -d --build` 即可（仅需约 30MB 内存，限制 `128m`）。然后在软件「账号与设置 → 私有 NAS 云盘同步」开启开关并填写局域网地址、可选外网地址和 `ACCESS_TOKEN` 即可。
 
-### 2. 跨网络异步同步（推荐：GitHub 私有仓库）
+### 2. 跨网络异步同步（可选：GitHub 私有仓库）
 1. 打开 **Antigravity Sync**，先登录你的「同步账号」与「同步密钥」（多台电脑保持完全一致）。
-2. 进入 **「账号与设置 → 2. GitHub 私有仓库云端同步」**：
+2. 进入 **「账号与设置 → GitHub 私有仓库同步」**：
    - 填入你的 GitHub Personal Access Token（Classic PAT 勾选 `repo`，或 Fine-grained PAT 开启 Contents 读写）。
-   - 点击 **「✨ 一键创建私有同步仓库」**（或在另一台电脑直接填入已创建的 `用户名/antigravity-chat-vault`）。
-   - 勾选启用后点击底部 **「💾 保存并上线」**。
-3. 回到主页即可点击 **「☁️ 立即双向同步」** 或顶部 **「⚡ 一键全部同步」**！
+   - 点击 **「一键创建私有仓库」**（或在另一台电脑直接填入已创建的 `用户名/antigravity-chat-vault`）。
+   - 打开启用开关后点击底部 **「保存并上线」**（或按 `Ctrl+S`）。
+3. 回到主页即可点击 **「立即同步」** 或顶部 **「一键全部同步」**。
 
 ### 3. 局域网实时同步
 1. 在两台 Windows 电脑上分别打开 **Antigravity Sync**。
 2. 输入**完全一致**的「同步账号」与「同步密钥」，并设置各自的设备名称（如 `办公室电脑`、`家里台式机`）。
-3. 点击 **「🚀 登录并上线发现」**。
-4. 在「在线终端」看到对方绿点在线后，点击 **「⚡ 一键全部同步」**（或先点 **「🔍 差异对比」** 预览变更）。
+3. 点击 **「登录并上线」**。
+4. 在「同账号在线终端」看到对方在线后，点击 **「一键全部同步」**（或先点 **「差异对比」** 预览变更并直接在差异页执行同步）。
 5. 同步完成后，重启或刷新 Antigravity 客户端即可看到完整合并后的对话与附件。
 
 ---
@@ -112,7 +119,7 @@ npm start
 # 运行全部自动化测试（Protobuf 路径重写 + 端到端双向同步 + GitHub 云端同步 + v1.3 增量/CAS/原子提交）
 npm test
 
-# 打包 Windows x64 独立便携 exe
+# 打包 Windows x64 安装向导 + 便携版（也可分别执行 build:setup / build:portable）
 npm run build:win
 ```
 
@@ -122,7 +129,9 @@ npm run build:win
 
 ```text
 antigravity-sync/
-├── build/                      # 应用图标 (icon.ico / icon.png)
+├── build/                      # 应用图标 (icon.ico / icon.png) 与 NSIS 向导脚本 (installer.nsh)
+├── scripts/
+│   └── afterPack.js            # 打包后自动裁剪冗余 Chromium 语言包与许可文件
 ├── nas-server/
 │   ├── server.js               # 零依赖私有 NAS 云盘服务端 (HTTP + 原子乐观锁)
 │   ├── Dockerfile              # Docker 镜像定义 (node:22-alpine)

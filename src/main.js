@@ -1,13 +1,14 @@
-const { app, BrowserWindow, ipcMain, Tray, Menu, dialog, Notification, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, dialog, Notification, nativeImage, nativeTheme, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
-const { loadConfig, saveConfig } = require('./configStore');
+const { loadConfig, saveConfig, loadManifestCache, saveManifestCache } = require('./configStore');
 const { SyncNode } = require('./core/syncNode');
 const { GitHubCloudSync } = require('./core/githubSync');
 const { NasCloudSync } = require('./core/nasSync');
 const { repairLocalDataDirPaths } = require('./core/pathRewriter');
 const { createRelayServer } = require('../relay-server/server');
 
+const APP_BOOT_TS = Date.now();
 let mainWindow = null;
 let tray = null;
 let isQuitting = false;
@@ -17,6 +18,23 @@ let githubCloud = null;
 let githubSyncing = false;
 let nasCloud = null;
 let nasSyncing = false;
+let startupLogsBuffer = [];
+let logSeq = 0;
+
+function getThemeColors(theme) {
+  if (theme === 'light') {
+    return {
+      backgroundColor: '#f7f7f8',
+      overlayColor: '#ffffff',
+      symbolColor: '#111318',
+    };
+  }
+  return {
+    backgroundColor: '#0f1012',
+    overlayColor: '#141518',
+    symbolColor: '#a1a1aa',
+  };
+}
 
 function createAppIcon() {
   const iconPng = path.join(__dirname, '..', 'build', 'icon.png');
@@ -47,8 +65,14 @@ function createTrayIcon() {
 }
 
 function sendToRenderer(channel, payload) {
+  let out = payload;
+  if (channel === 'log' && payload && typeof payload === 'object') {
+    out = payload.id ? payload : { ...payload, id: ++logSeq };
+    startupLogsBuffer.push(out);
+    if (startupLogsBuffer.length > 80) startupLogsBuffer.shift();
+  }
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send(channel, payload);
+    mainWindow.webContents.send(channel, out);
   }
 }
 
@@ -106,15 +130,27 @@ function getNasStatus(cfg = loadConfig()) {
 }
 
 function createWindow() {
+  const cfg = loadConfig();
+  const theme = cfg.theme === 'light' ? 'light' : 'dark';
+  nativeTheme.themeSource = theme;
+  const palette = getThemeColors(theme);
+
   mainWindow = new BrowserWindow({
-    width: 1080,
+    width: 1120,
     height: 760,
-    minWidth: 900,
-    minHeight: 640,
-    title: 'Antigravity Sync — 多终端一键同步',
+    minWidth: 920,
+    minHeight: 620,
+    show: false,
+    title: 'Antigravity Sync',
     icon: createAppIcon(),
-    backgroundColor: '#0b1020',
+    backgroundColor: palette.backgroundColor,
     autoHideMenuBar: true,
+    titleBarStyle: 'hidden',
+    titleBarOverlay: {
+      color: palette.overlayColor,
+      symbolColor: palette.symbolColor,
+      height: 52,
+    },
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -122,11 +158,23 @@ function createWindow() {
     },
   });
 
+  mainWindow.once('ready-to-show', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+      const readyMs = Date.now() - APP_BOOT_TS;
+      sendToRenderer('log', {
+        ts: Date.now(),
+        level: 'info',
+        message: `[启动性能] 主窗口就绪 ${readyMs}ms`,
+      });
+    }
+  });
+
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
   mainWindow.on('close', (event) => {
-    const cfg = loadConfig();
-    if (!isQuitting && cfg.minimizeToTray) {
+    const latestCfg = loadConfig();
+    if (!isQuitting && latestCfg.minimizeToTray) {
       event.preventDefault();
       mainWindow.hide();
     }
@@ -232,7 +280,8 @@ async function runGithubSyncNow() {
     });
 
     if (syncNode) {
-      sendToRenderer('local-changed', syncNode.getLocalManifest());
+      const refreshed = await syncNode.refreshLocalManifestAsync();
+      saveManifestCache(updatedCfg.dataDir, refreshed);
     }
     sendToRenderer('sync-complete', stats);
     sendToRenderer('github-status-changed', getGithubStatus(updatedCfg));
@@ -285,7 +334,8 @@ async function runNasSyncNow() {
     });
 
     if (syncNode) {
-      sendToRenderer('local-changed', syncNode.getLocalManifest());
+      const refreshed = await syncNode.refreshLocalManifestAsync();
+      saveManifestCache(updatedCfg.dataDir, refreshed);
     }
     sendToRenderer('sync-complete', stats);
     sendToRenderer('nas-status-changed', getNasStatus(updatedCfg));
@@ -344,6 +394,10 @@ function initSyncNode() {
   nasCloud = new NasCloudSync();
   syncNode = new SyncNode(cfg);
 
+  // Instant fast metadata preload (~10-15ms) merged with cached brain sizes
+  const cachedMetaMap = loadManifestCache(cfg.dataDir);
+  syncNode.getFastManifest(cachedMetaMap);
+
   syncNode.on('peers-updated', (peers) => {
     sendToRenderer('peers-updated', peers);
     refreshTrayMenu();
@@ -356,6 +410,9 @@ function initSyncNode() {
 
   syncNode.on('local-changed', (manifest) => {
     sendToRenderer('local-changed', manifest);
+    if (Array.isArray(manifest) && manifest.length > 0 && !manifest[0].isQuickEstimate) {
+      saveManifestCache(syncNode.config.dataDir, manifest);
+    }
   });
 
   syncNode.on('sync-progress', (progress) => {
@@ -376,25 +433,49 @@ function initSyncNode() {
     sendToRenderer('log', entry);
   });
 
-  // Auto-restore embedded relay if previously enabled
-  if (cfg.embeddedRelayEnabled) {
-    const relayPort = Number(cfg.embeddedRelayPort || 19529);
-    embeddedRelay = createRelayServer({
-      port: relayPort,
-      onLog: (msg) => sendToRenderer('log', { ts: Date.now(), level: 'info', message: `[本机中继] ${msg}` }),
-    });
-    embeddedRelay.start().catch((err) => {
-      embeddedRelay = null;
-      sendToRenderer('log', { ts: Date.now(), level: 'warn', message: `自动恢复本机中继失败: ${err.message}` });
-    });
-  }
+  // Defer network sockets, scrypt key derivation & full async brain scan until after first paint
+  setImmediate(() => {
+    // Auto-restore embedded relay if previously enabled
+    if (cfg.embeddedRelayEnabled) {
+      const relayPort = Number(cfg.embeddedRelayPort || 19529);
+      embeddedRelay = createRelayServer({
+        port: relayPort,
+        onLog: (msg) => sendToRenderer('log', { ts: Date.now(), level: 'info', message: `[本机中继] ${msg}` }),
+      });
+      embeddedRelay.start().catch((err) => {
+        embeddedRelay = null;
+        sendToRenderer('log', { ts: Date.now(), level: 'warn', message: `自动恢复本机中继失败: ${err.message}` });
+      });
+    }
 
-  // Auto-start if user already saved accountId & syncKey
-  if (cfg.accountId && cfg.syncKey) {
-    syncNode.start(cfg).catch((err) => {
-      sendToRenderer('log', { ts: Date.now(), level: 'error', message: `自动上线失败: ${err.message}` });
-    });
-  }
+    const scanStartTs = Date.now();
+    const runBgScan = () =>
+      syncNode
+        .refreshLocalManifestAsync()
+        .then((manifest) => {
+          const scanMs = Date.now() - scanStartTs;
+          saveManifestCache(cfg.dataDir, manifest);
+          sendToRenderer('log', {
+            ts: Date.now(),
+            level: 'info',
+            message: `[启动性能] 后台索引完成 ${scanMs}ms · 共 ${manifest.length} 个本机对话`,
+          });
+        })
+        .catch(() => {});
+
+    // Auto-start if user already saved accountId & syncKey
+    if (cfg.accountId && cfg.syncKey) {
+      syncNode
+        .start(cfg, { cachedMetaMap, skipInitialAsyncScan: true })
+        .then(() => runBgScan())
+        .catch((err) => {
+          sendToRenderer('log', { ts: Date.now(), level: 'error', message: `自动上线失败: ${err.message}` });
+          runBgScan();
+        });
+    } else {
+      runBgScan();
+    }
+  });
 
   // Optional single-shot cloud sync on app startup (sequential to avoid overlapping DB writes)
   const autoRunNas = isNasConfigured(cfg) && cfg.nasAutoSyncOnStart;
@@ -424,8 +505,9 @@ function registerIpcHandlers() {
     const config = loadConfig();
     const status = syncNode ? syncNode.getStatus() : null;
     const peers = syncNode ? syncNode.getOnlinePeers() : [];
-    const manifest = syncNode ? syncNode.getLocalManifest() : [];
+    const manifest = syncNode ? syncNode.getCachedLocalManifest() : [];
     return {
+      appVersion: app.getVersion(),
       config,
       status,
       peers,
@@ -433,6 +515,7 @@ function registerIpcHandlers() {
       githubStatus: getGithubStatus(config),
       nasStatus: getNasStatus(config),
       embeddedRelayRunning: Boolean(embeddedRelay),
+      initialLogs: startupLogsBuffer.slice(),
     };
   });
 
@@ -450,7 +533,8 @@ function registerIpcHandlers() {
     if (!saved.accountId || !saved.syncKey) {
       throw new Error('请填写同步账号和同步密钥');
     }
-    await syncNode.start(saved);
+    const cachedMetaMap = loadManifestCache(saved.dataDir);
+    await syncNode.start(saved, { cachedMetaMap });
     const ghStatus = getGithubStatus(saved);
     const nasStatus = getNasStatus(saved);
     sendToRenderer('github-status-changed', ghStatus);
@@ -460,7 +544,7 @@ function registerIpcHandlers() {
       config: saved,
       status: syncNode.getStatus(),
       peers: syncNode.getOnlinePeers(),
-      manifest: syncNode.getLocalManifest(),
+      manifest: syncNode.getCachedLocalManifest(),
       githubStatus: ghStatus,
       nasStatus,
     };
@@ -473,8 +557,11 @@ function registerIpcHandlers() {
     return { status: syncNode.getStatus() };
   });
 
-  ipcMain.handle('refresh-local', () => {
-    return syncNode ? syncNode.getLocalManifest() : [];
+  ipcMain.handle('refresh-local', async () => {
+    if (!syncNode) return [];
+    const manifest = await syncNode.refreshLocalManifestAsync();
+    saveManifestCache(syncNode.config.dataDir, manifest);
+    return manifest;
   });
 
   ipcMain.handle('preview-diff', async (_evt, peerId) => {
@@ -543,7 +630,8 @@ function registerIpcHandlers() {
       message: `路径修复完成：扫描 ${report.scannedConversations} 个对话，修复 ${report.repairedConversations} 个对话（重映射 ${report.modifiedDbFields} 处数据库路径${healInfo}、${report.modifiedBrainFiles} 个附件文本），原文件已备份至 .sync_backups`,
     });
     if (syncNode) {
-      sendToRenderer('local-changed', syncNode.getLocalManifest());
+      const manifest = await syncNode.refreshLocalManifestAsync();
+      saveManifestCache(cfg.dataDir, manifest);
     }
     return report;
   });
@@ -555,6 +643,34 @@ function registerIpcHandlers() {
     });
     if (res.canceled || !res.filePaths.length) return null;
     return res.filePaths[0];
+  });
+
+  ipcMain.handle('open-path', async (_evt, targetPath) => {
+    const dir = (targetPath && String(targetPath).trim()) || loadConfig().dataDir;
+    if (!dir || !fs.existsSync(dir)) {
+      throw new Error('目标目录不存在');
+    }
+    const errMsg = await shell.openPath(dir);
+    if (errMsg) throw new Error(errMsg);
+    return { ok: true };
+  });
+
+  ipcMain.handle('set-theme', (_evt, theme) => {
+    const nextTheme = theme === 'light' ? 'light' : 'dark';
+    saveConfig({ theme: nextTheme });
+    nativeTheme.themeSource = nextTheme;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      const palette = getThemeColors(nextTheme);
+      mainWindow.setBackgroundColor(palette.backgroundColor);
+      if (typeof mainWindow.setTitleBarOverlay === 'function') {
+        mainWindow.setTitleBarOverlay({
+          color: palette.overlayColor,
+          symbolColor: palette.symbolColor,
+          height: 52,
+        });
+      }
+    }
+    return { theme: nextTheme };
   });
 
   ipcMain.handle('toggle-embedded-relay', async (_evt, { enable, port }) => {
@@ -596,10 +712,10 @@ if (!gotLock) {
   });
 
   app.whenReady().then(() => {
-    createWindow();
-    refreshTrayMenu = createTray();
     initSyncNode();
     registerIpcHandlers();
+    createWindow();
+    refreshTrayMenu = createTray();
   });
 
   app.on('before-quit', async () => {

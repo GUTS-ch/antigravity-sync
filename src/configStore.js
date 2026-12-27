@@ -29,6 +29,7 @@ function getDefaultConfig() {
     skipLogs: true,
     conflictPolicy: 'newest',
     minimizeToTray: true,
+    theme: 'dark',
     embeddedRelayEnabled: false,
     embeddedRelayPort: 19529,
     githubEnabled: false,
@@ -51,16 +52,30 @@ function getDefaultConfig() {
   };
 }
 
+let cachedConfig = null;
+let cachedMtimeMs = -1;
+
 function loadConfig() {
-  const defaults = getDefaultConfig();
   const cfgPath = getConfigPath();
   try {
-    if (fs.existsSync(cfgPath)) {
-      const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-      return { ...defaults, ...raw };
+    const st = fs.statSync(cfgPath);
+    if (cachedConfig && st.mtimeMs === cachedMtimeMs) {
+      return { ...cachedConfig };
     }
-  } catch {}
-  return defaults;
+    const defaults = getDefaultConfig();
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cachedConfig = { ...defaults, ...raw };
+    cachedMtimeMs = st.mtimeMs;
+    return { ...cachedConfig };
+  } catch {
+    if (cachedConfig && cachedMtimeMs === -1) {
+      return { ...cachedConfig };
+    }
+    const defaults = getDefaultConfig();
+    cachedConfig = defaults;
+    cachedMtimeMs = -1;
+    return { ...defaults };
+  }
 }
 
 function saveConfig(partial) {
@@ -68,12 +83,59 @@ function saveConfig(partial) {
   const merged = { ...current, ...partial };
   const dir = getConfigDir();
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(getConfigPath(), JSON.stringify(merged, null, 2), 'utf8');
+  const cfgPath = getConfigPath();
+  fs.writeFileSync(cfgPath, JSON.stringify(merged, null, 2), 'utf8');
+  cachedConfig = { ...merged };
+  try {
+    cachedMtimeMs = fs.statSync(cfgPath).mtimeMs;
+  } catch {
+    cachedMtimeMs = -1;
+  }
   return merged;
+}
+
+function getManifestCachePath() {
+  return path.join(getConfigDir(), 'manifest-cache.json');
+}
+
+function loadManifestCache(dataDir) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(getManifestCachePath(), 'utf8'));
+    if (raw && raw.dataDir === dataDir && raw.entries && typeof raw.entries === 'object') {
+      return raw.entries;
+    }
+  } catch {}
+  return {};
+}
+
+function saveManifestCache(dataDir, manifest) {
+  try {
+    const entries = {};
+    for (const item of manifest || []) {
+      if (!item || !item.conversationId) continue;
+      entries[item.conversationId] = {
+        brainFileCount: item.brainFileCount || 0,
+        brainSize: item.brainSize || 0,
+        brainDigest: item.brainDigest || '',
+        totalSize: item.totalSize || 0,
+        lastModifiedMs: item.lastModifiedMs || 0,
+        annotationHash: item.annotationHash || '',
+      };
+    }
+    const dir = getConfigDir();
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      getManifestCachePath(),
+      JSON.stringify({ dataDir, updatedAt: Date.now(), entries }),
+      'utf8'
+    );
+  } catch {}
 }
 
 module.exports = {
   loadConfig,
   saveConfig,
   getConfigPath,
+  loadManifestCache,
+  saveManifestCache,
 };

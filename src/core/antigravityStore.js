@@ -49,12 +49,59 @@ function safeStat(filePath) {
 // Dependency / VCS / cache directories inside brain/scratch that should never be synced
 const SKIP_BRAIN_DIR_NAMES = new Set(['node_modules', '.git', '__pycache__', '.venv', 'venv']);
 
+const annotationHashCache = new Map();
+
+function getCachedAnnotationHash(annPath, annStat) {
+  if (!annStat) return '';
+  const prev = annotationHashCache.get(annPath);
+  if (prev && prev.size === annStat.size && prev.mtimeMs === annStat.mtimeMs) {
+    return prev.hash;
+  }
+  const annBuf = fs.readFileSync(annPath);
+  const hash = computeNormalizedAnnotationHash(annBuf);
+  if (annotationHashCache.size > 500) {
+    annotationHashCache.clear();
+  }
+  annotationHashCache.set(annPath, { size: annStat.size, mtimeMs: annStat.mtimeMs, hash });
+  return hash;
+}
+
+async function getCachedAnnotationHashAsync(annPath, annStat) {
+  if (!annStat) return '';
+  const prev = annotationHashCache.get(annPath);
+  if (prev && prev.size === annStat.size && prev.mtimeMs === annStat.mtimeMs) {
+    return prev.hash;
+  }
+  const annBuf = await fs.promises.readFile(annPath);
+  const hash = computeNormalizedAnnotationHash(annBuf);
+  if (annotationHashCache.size > 500) {
+    annotationHashCache.clear();
+  }
+  annotationHashCache.set(annPath, { size: annStat.size, mtimeMs: annStat.mtimeMs, hash });
+  return hash;
+}
+
+function shouldSkipBrainRelPath(relPath, isDir, skipLogs) {
+  if (!skipLogs) return false;
+  if (isDir) {
+    return relPath === '.system_generated/logs/chunks';
+  }
+  if (
+    relPath.startsWith('.system_generated/logs/') &&
+    !relPath.startsWith('.system_generated/logs/media/') &&
+    (relPath.endsWith('.jsonl') || relPath.startsWith('.system_generated/logs/chunks/'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function collectFilesRecursive(rootDir, opts = {}) {
   const { skipLogs = true, maxFileBytes = 50 * 1024 * 1024 } = opts;
   const results = [];
   if (!fs.existsSync(rootDir)) return results;
 
-  function walk(dir) {
+  function walk(dir, relPrefix) {
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -62,21 +109,17 @@ function collectFilesRecursive(rootDir, opts = {}) {
       return;
     }
     for (const entry of entries) {
-      if (entry.isDirectory() && SKIP_BRAIN_DIR_NAMES.has(entry.name)) {
+      const isDir = entry.isDirectory();
+      if (isDir && SKIP_BRAIN_DIR_NAMES.has(entry.name)) {
+        continue;
+      }
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (shouldSkipBrainRelPath(relPath, isDir, skipLogs)) {
         continue;
       }
       const fullPath = path.join(dir, entry.name);
-      const relPath = path.relative(rootDir, fullPath).replace(/\\/g, '/');
-      if (
-        skipLogs &&
-        relPath.startsWith('.system_generated/logs/') &&
-        !relPath.startsWith('.system_generated/logs/media/') &&
-        (relPath.endsWith('.jsonl') || relPath.startsWith('.system_generated/logs/chunks/'))
-      ) {
-        continue;
-      }
-      if (entry.isDirectory()) {
-        walk(fullPath);
+      if (isDir) {
+        walk(fullPath, relPath);
       } else if (entry.isFile()) {
         const st = safeStat(fullPath);
         if (st && st.size <= maxFileBytes) {
@@ -86,7 +129,59 @@ function collectFilesRecursive(rootDir, opts = {}) {
     }
   }
 
-  walk(rootDir);
+  walk(rootDir, '');
+  results.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  return results;
+}
+
+async function safeStatAsync(filePath) {
+  try {
+    return await fs.promises.stat(filePath);
+  } catch {
+    return null;
+  }
+}
+
+async function collectFilesRecursiveAsync(rootDir, opts = {}) {
+  const { skipLogs = true, maxFileBytes = 50 * 1024 * 1024 } = opts;
+  const results = [];
+
+  async function walk(dir, relPrefix) {
+    let entries;
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const statTasks = [];
+    for (const entry of entries) {
+      const isDir = entry.isDirectory();
+      if (isDir && SKIP_BRAIN_DIR_NAMES.has(entry.name)) {
+        continue;
+      }
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (shouldSkipBrainRelPath(relPath, isDir, skipLogs)) {
+        continue;
+      }
+      const fullPath = path.join(dir, entry.name);
+      if (isDir) {
+        await walk(fullPath, relPath);
+      } else if (entry.isFile()) {
+        statTasks.push(
+          safeStatAsync(fullPath).then((st) => {
+            if (st && st.size <= maxFileBytes) {
+              results.push({ relPath, fullPath, size: st.size, mtimeMs: st.mtimeMs });
+            }
+          })
+        );
+      }
+    }
+    if (statTasks.length > 0) {
+      await Promise.all(statTasks);
+    }
+  }
+
+  await walk(rootDir, '');
   results.sort((a, b) => a.relPath.localeCompare(b.relPath));
   return results;
 }
@@ -237,8 +332,7 @@ function scanSingleConversation(dataDir = DEFAULT_DATA_DIR, id, options = {}, pr
   const brainFiles = includeBrain ? collectFilesRecursive(convBrainDir, { skipLogs }) : [];
 
   const dbSize = (dbStat ? dbStat.size : 0) + (walStat ? walStat.size : 0);
-  const annBuf = annStat ? fs.readFileSync(annPath) : null;
-  const annotationHash = computeNormalizedAnnotationHash(annBuf);
+  const annotationHash = getCachedAnnotationHash(annPath, annStat);
   const brainSize = brainFiles.reduce((acc, f) => acc + f.size, 0);
   const brainDigest = computeBrainDigest(brainFiles);
 
@@ -325,6 +419,7 @@ function scanConversations(dataDir = DEFAULT_DATA_DIR, options = {}) {
   }
 
   for (const id of summaries.keys()) {
+    if (ids.has(id)) continue;
     const hasDb = fs.existsSync(path.join(convDir, `${id}.db`));
     const hasAnn = fs.existsSync(path.join(annDir, `${id}.pbtxt`));
     if (hasDb || hasAnn) {
@@ -337,6 +432,207 @@ function scanConversations(dataDir = DEFAULT_DATA_DIR, options = {}) {
     const entry = scanSingleConversation(dataDir, id, options, summaries);
     if (entry) manifest.push(entry);
   }
+
+  manifest.sort((a, b) => (b.lastModifiedMs || 0) - (a.lastModifiedMs || 0));
+  return manifest;
+}
+
+/**
+ * Ultra-fast metadata scan for instant UI startup (~10-15ms):
+ * Skips recursive brain/ traversal and uses optional cached display sizes until async full scan completes.
+ */
+function scanConversationsFast(dataDir = DEFAULT_DATA_DIR, options = {}, cachedMetaMap = null) {
+  const { includeBrain = true } = options;
+  const summaries = readSummariesMap(dataDir);
+  const convDir = path.join(dataDir, 'conversations');
+  const annDir = path.join(dataDir, 'annotations');
+  const ids = new Set();
+
+  if (fs.existsSync(convDir)) {
+    for (const name of fs.readdirSync(convDir)) {
+      if (name.endsWith('.db')) ids.add(name.slice(0, -3));
+    }
+  }
+  if (fs.existsSync(annDir)) {
+    for (const name of fs.readdirSync(annDir)) {
+      if (name.endsWith('.pbtxt')) ids.add(name.slice(0, -6));
+    }
+  }
+
+  const manifest = [];
+  for (const id of ids) {
+    const dbStat = safeStat(path.join(convDir, `${id}.db`));
+    const walStat = safeStat(path.join(convDir, `${id}.db-wal`));
+    const annStat = safeStat(path.join(annDir, `${id}.pbtxt`));
+    if (!dbStat && !annStat) continue;
+
+    const dbSize = (dbStat ? dbStat.size : 0) + (walStat ? walStat.size : 0);
+    const annSize = annStat ? annStat.size : 0;
+    const summary = summaries.get(id) || null;
+    const cached = cachedMetaMap && cachedMetaMap[id] ? cachedMetaMap[id] : null;
+    const brainSize = includeBrain && cached ? Number(cached.brainSize || 0) : 0;
+    const brainFileCount = includeBrain && cached ? Number(cached.brainFileCount || 0) : 0;
+    const brainDigest = includeBrain && cached ? String(cached.brainDigest || '') : '';
+    const hasLiveWal = Boolean(walStat && walStat.size > 0);
+    const summaryMs = summary && summary.lastModifiedMs ? summary.lastModifiedMs : 0;
+    const cachedModMs = cached ? Number(cached.lastModifiedMs || 0) : 0;
+
+    const lastModifiedMs =
+      summaryMs > 0
+        ? Math.max(summaryMs, hasLiveWal ? Math.floor(walStat.mtimeMs) : 0, cachedModMs)
+        : Math.floor(
+            Math.max(
+              dbStat ? dbStat.mtimeMs : 0,
+              walStat ? walStat.mtimeMs : 0,
+              annStat ? annStat.mtimeMs : 0,
+              cachedModMs
+            )
+          );
+    const stepCount = summary ? summary.stepCount : 0;
+
+    manifest.push({
+      conversationId: id,
+      title: (summary && summary.title) || `对话 ${id.slice(0, 8)}`,
+      preview: (summary && summary.preview) || '',
+      stepCount,
+      lastModifiedMs,
+      lastModifiedTime: (summary && summary.lastModifiedTime) || new Date(lastModifiedMs || Date.now()).toISOString(),
+      dbSize,
+      annotationHash: (cached && cached.annotationHash) || '',
+      brainFileCount,
+      brainSize,
+      brainDigest,
+      totalSize: dbSize + annSize + brainSize,
+      contentHash: '',
+      hasDb: Boolean(dbStat),
+      hasAnnotation: Boolean(annStat),
+      hasSummary: Boolean(summary),
+      isQuickEstimate: true,
+    });
+  }
+
+  manifest.sort((a, b) => (b.lastModifiedMs || 0) - (a.lastModifiedMs || 0));
+  return manifest;
+}
+
+async function scanSingleConversationAsync(dataDir, id, options, summaries) {
+  const { includeBrain = true, skipLogs = true } = options;
+  const convDir = path.join(dataDir, 'conversations');
+  const annDir = path.join(dataDir, 'annotations');
+  const brainDir = path.join(dataDir, 'brain');
+
+  const dbPath = path.join(convDir, `${id}.db`);
+  const walPath = path.join(convDir, `${id}.db-wal`);
+  const annPath = path.join(annDir, `${id}.pbtxt`);
+  const convBrainDir = path.join(brainDir, id);
+
+  const [dbStat, walStat, annStat] = await Promise.all([
+    safeStatAsync(dbPath),
+    safeStatAsync(walPath),
+    safeStatAsync(annPath),
+  ]);
+  if (!dbStat && !annStat) return null;
+
+  const [brainFiles, annotationHash] = await Promise.all([
+    includeBrain ? collectFilesRecursiveAsync(convBrainDir, { skipLogs }) : Promise.resolve([]),
+    getCachedAnnotationHashAsync(annPath, annStat),
+  ]);
+
+  const dbSize = (dbStat ? dbStat.size : 0) + (walStat ? walStat.size : 0);
+  const brainSize = brainFiles.reduce((acc, f) => acc + f.size, 0);
+  const brainDigest = computeBrainDigest(brainFiles);
+
+  const summary = summaries.get(id) || null;
+  const brainMaxMtimeMs = brainFiles.length > 0 ? Math.max(...brainFiles.map((f) => f.mtimeMs)) : 0;
+  const hasLiveWal = Boolean(walStat && walStat.size > 0);
+  const summaryMs = summary && summary.lastModifiedMs ? summary.lastModifiedMs : 0;
+
+  const lastModifiedMs =
+    summaryMs > 0
+      ? Math.max(summaryMs, hasLiveWal ? Math.floor(walStat.mtimeMs) : 0, Math.floor(brainMaxMtimeMs))
+      : Math.floor(
+          Math.max(
+            dbStat ? dbStat.mtimeMs : 0,
+            walStat ? walStat.mtimeMs : 0,
+            annStat ? annStat.mtimeMs : 0,
+            brainMaxMtimeMs
+          )
+        );
+  const stepCount = summary ? summary.stepCount : 0;
+
+  const contentHash = crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        id,
+        dbSize,
+        stepCount,
+        annotationHash,
+        brainDigest,
+        lastModSec: Math.floor(lastModifiedMs / 1000),
+      })
+    )
+    .digest('hex')
+    .slice(0, 24);
+
+  return {
+    conversationId: id,
+    title: (summary && summary.title) || `对话 ${id.slice(0, 8)}`,
+    preview: (summary && summary.preview) || '',
+    stepCount,
+    lastModifiedMs,
+    lastModifiedTime: (summary && summary.lastModifiedTime) || new Date(lastModifiedMs || Date.now()).toISOString(),
+    dbSize,
+    annotationHash,
+    brainFileCount: brainFiles.length,
+    brainSize,
+    brainDigest,
+    totalSize: dbSize + (annStat ? annStat.size : 0) + brainSize,
+    contentHash,
+    hasDb: Boolean(dbStat),
+    hasAnnotation: Boolean(annStat),
+    hasSummary: Boolean(summary),
+  };
+}
+
+/**
+ * Non-blocking full conversation scan using fs.promises with bounded concurrency.
+ * Produces identical hashes and metadata to scanConversations() without freezing the Electron UI thread.
+ */
+async function scanConversationsAsync(dataDir = DEFAULT_DATA_DIR, options = {}) {
+  const summaries = readSummariesMap(dataDir);
+  const convDir = path.join(dataDir, 'conversations');
+  const annDir = path.join(dataDir, 'annotations');
+  const ids = new Set();
+
+  const [convNames, annNames] = await Promise.all([
+    fs.promises.readdir(convDir).catch(() => []),
+    fs.promises.readdir(annDir).catch(() => []),
+  ]);
+
+  for (const name of convNames) {
+    if (name.endsWith('.db')) ids.add(name.slice(0, -3));
+  }
+  for (const name of annNames) {
+    if (name.endsWith('.pbtxt')) ids.add(name.slice(0, -6));
+  }
+
+  const idList = [...ids];
+  const manifest = [];
+  const concurrency = 8;
+  let cursor = 0;
+
+  async function worker() {
+    while (cursor < idList.length) {
+      const idx = cursor;
+      cursor += 1;
+      const entry = await scanSingleConversationAsync(dataDir, idList[idx], options, summaries);
+      if (entry) manifest.push(entry);
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(concurrency, idList.length) }, () => worker());
+  await Promise.all(workers);
 
   manifest.sort((a, b) => (b.lastModifiedMs || 0) - (a.lastModifiedMs || 0));
   return manifest;
@@ -1494,6 +1790,8 @@ module.exports = {
   getDefaultDataDir,
   scanSingleConversation,
   scanConversations,
+  scanConversationsFast,
+  scanConversationsAsync,
   exportConversationBundle,
   exportConversationBundleV2,
   inspectBundleCasRefs,

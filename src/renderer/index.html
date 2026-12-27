@@ -1,52 +1,73 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Antigravity Sync — 多终端一键同步</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self';" />
+  <title>Antigravity Sync</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- Top Header -->
+    <!-- Top Bar (Integrated Titlebar) -->
     <header class="topbar">
       <div class="brand">
-        <div class="brand-logo">
-          <svg width="26" height="26" viewBox="0 0 64 64" fill="none">
-            <defs>
-              <linearGradient id="logoGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stop-color="#3b82f6"/>
-                <stop offset="100%" stop-color="#8b5cf6"/>
-              </linearGradient>
-            </defs>
-            <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#logoGrad)"/>
-            <path d="M22 25h16l-4-4M42 39H26l4 4" stroke="#fff" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
-            <circle cx="20" cy="39" r="3.5" fill="#34d399"/>
-            <circle cx="44" cy="25" r="3.5" fill="#34d399"/>
+        <div class="brand-logo" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 19L10.6 5.4a1.5 1.5 0 0 1 2.8 0L19 19" />
+            <path d="M8.5 14.5c2-1.4 5-1.4 7 0" />
           </svg>
         </div>
-        <div>
-          <div class="brand-title">Antigravity Sync <span class="ver-pill">v1.4.0</span></div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <span class="brand-title">Antigravity Sync</span>
+            <span class="ver-pill" id="appVersionPill">v1.5.0</span>
+          </div>
           <div class="brand-sub" id="subtitleText">未登录同步账号</div>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <div class="status-pill" id="onlineBadge">
+        <div class="status-pill" id="onlineBadge" title="本机同步节点状态">
           <span class="dot offline" id="statusDot"></span>
           <span id="statusText">离线</span>
         </div>
-        <button class="btn btn-primary btn-sync-all" id="btnSyncAll" disabled>
-          ⚡ 一键全部同步
+
+        <button class="btn btn-ghost btn-icon" id="btnToggleTheme" title="切换深色 / 浅色外观" aria-label="切换主题">
+          <svg id="themeIconSun" class="icon hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <svg id="themeIconMoon" class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+        </button>
+
+        <button class="btn btn-primary" id="btnSyncAll" disabled>
+          <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+            <path d="M3 3v5h5" />
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+            <path d="M16 16h5v5" />
+          </svg>
+          <span>一键全部同步</span>
         </button>
       </div>
     </header>
 
-    <!-- Progress Bar -->
+    <!-- Progress Banner -->
     <div class="progress-banner hidden" id="progressBanner">
       <div class="progress-info">
-        <span id="progressText">准备同步...</span>
-        <span id="progressPercent">0%</span>
+        <div class="progress-left">
+          <svg class="icon spin" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+          </svg>
+          <span id="progressText">准备同步...</span>
+        </div>
+        <div class="progress-right">
+          <span class="progress-percent" id="progressPercent">0%</span>
+          <button class="btn-link" id="btnProgressViewLog">查看日志</button>
+        </div>
       </div>
       <div class="progress-track">
         <div class="progress-fill" id="progressFill" style="width: 0%"></div>
@@ -57,140 +78,257 @@
     <div class="main-body">
       <!-- Sidebar Navigation -->
       <aside class="sidebar">
-        <nav class="nav-list">
+        <nav class="nav-list" aria-label="主导航">
           <button class="nav-item active" data-tab="devices">
-            <span class="nav-icon">📡</span>
-            <span>在线终端与云端</span>
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="3" width="20" height="14" rx="2" />
+              <path d="M8 21h8M12 17v4" />
+            </svg>
+            <span class="nav-label">同步与终端</span>
             <span class="nav-badge" id="peerCountBadge">0</span>
           </button>
+
           <button class="nav-item" data-tab="conversations">
-            <span class="nav-icon">💬</span>
-            <span>聊天对话</span>
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            </svg>
+            <span class="nav-label">聊天对话</span>
             <span class="nav-badge" id="convCountBadge">0</span>
           </button>
+
           <button class="nav-item" data-tab="logs">
-            <span class="nav-icon">📋</span>
-            <span>同步日志</span>
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="4 17 10 11 4 5" />
+              <line x1="12" y1="19" x2="20" y2="19" />
+            </svg>
+            <span class="nav-label">同步日志</span>
           </button>
+
           <button class="nav-item" data-tab="settings">
-            <span class="nav-icon">⚙️</span>
-            <span>账号与设置</span>
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="21" y1="4" x2="14" y2="4" />
+              <line x1="10" y1="4" x2="3" y2="4" />
+              <line x1="21" y1="12" x2="12" y2="12" />
+              <line x1="8" y1="12" x2="3" y2="12" />
+              <line x1="21" y1="20" x2="16" y2="20" />
+              <line x1="12" y1="20" x2="3" y2="20" />
+              <circle cx="12" cy="4" r="2" />
+              <circle cx="10" cy="12" r="2" />
+              <circle cx="14" cy="20" r="2" />
+            </svg>
+            <span class="nav-label">账号与设置</span>
+            <span class="nav-dirty-dot hidden" id="navSettingsDirty" title="有未保存的设置"></span>
           </button>
         </nav>
 
         <div class="local-card">
-          <div class="local-card-title">本机节点信息</div>
+          <div class="local-card-title">本机节点</div>
           <div class="local-kv"><span>设备名</span><strong id="infoDeviceName">-</strong></div>
           <div class="local-kv"><span>局域网</span><strong id="infoLocalIp">-</strong></div>
           <div class="local-kv"><span>NAS 云盘</span><strong id="infoNasState">未启用</strong></div>
-          <div class="local-kv"><span>GitHub 云端</span><strong id="infoGithubState">未启用</strong></div>
-          <div class="local-kv"><span>中继状态</span><strong id="infoRelayState">未启用</strong></div>
-          <div class="local-kv"><span>自动同步</span><strong id="infoAutoSync">按需手动</strong></div>
+          <div class="local-kv"><span>GitHub</span><strong id="infoGithubState">未启用</strong></div>
+          <div class="local-kv"><span>中继服务</span><strong id="infoRelayState">未启用</strong></div>
+          <div class="local-kv"><span>同步策略</span><strong id="infoAutoSync">手动触发</strong></div>
         </div>
       </aside>
 
       <!-- Content Area -->
-      <main class="content">
-        <!-- TAB 1: Online Devices & GitHub Cloud -->
+      <main class="content" id="mainContent">
+        <!-- TAB 1: Sync Targets & Online Devices -->
         <section class="tab-panel active" id="tab-devices">
           <!-- Login prompt if not configured -->
           <div class="card hero-login hidden" id="quickLoginCard">
-            <h3>登录同一同步账号，即可发现并同步其他终端</h3>
-            <p class="muted">在你的多台电脑上输入相同的「同步账号」与「同步密钥」，支持局域网自动发现直连，或通过「GitHub 私有仓库」实现跨网络异步加密同步（全程 AES-256-GCM 端到端加密）。</p>
+            <div class="card-head-simple">
+              <h3>登录同步账号</h3>
+              <p class="muted">在多台电脑输入相同的同步账号与密钥，即可启用 NAS 私有云盘、GitHub 私有仓库或局域网端到端加密同步。</p>
+            </div>
             <div class="form-grid">
-              <label>
-                <span>同步账号（如邮箱或昵称）</span>
+              <label class="field">
+                <span class="field-label">同步账号</span>
                 <input type="text" id="quickAccountId" placeholder="例如：my-antigravity-sync" />
               </label>
-              <label>
-                <span>同步密钥（用于加密与鉴权）</span>
-                <input type="password" id="quickSyncKey" placeholder="输入自定义强密码" />
+              <label class="field">
+                <span class="field-label">同步密钥</span>
+                <div class="input-password-wrap">
+                  <input type="password" id="quickSyncKey" placeholder="输入端到端加密密码" />
+                  <button type="button" class="btn-eye" data-target="quickSyncKey" aria-label="显示或隐藏密钥"></button>
+                </div>
               </label>
-              <label>
-                <span>本机设备名称</span>
+              <label class="field">
+                <span class="field-label">本机设备名称</span>
                 <input type="text" id="quickDeviceName" placeholder="例如：办公室电脑" />
               </label>
             </div>
             <div class="form-actions">
-              <button class="btn btn-primary" id="btnQuickLogin">🚀 登录并上线发现</button>
+              <button class="btn btn-primary" id="btnQuickLogin">
+                <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" />
+                  <polyline points="10 17 15 12 10 7" />
+                  <line x1="15" y1="12" x2="3" y2="12" />
+                </svg>
+                <span>登录并上线</span>
+              </button>
             </div>
           </div>
 
-          <!-- Private NAS Cloud Vault Card -->
-          <div class="card cloud-card nas-cloud-card" id="nasCloudCard">
-            <div class="cloud-card-left">
-              <div class="cloud-title-row">
-                <span class="cloud-icon">🏠</span>
-                <div>
-                  <div class="cloud-title">
-                    私有 NAS 云盘同步
-                    <span class="tag tag-nas" id="nasCardBadge">未配置</span>
+          <!-- Cloud Targets Section -->
+          <div class="section-header">
+            <div class="section-header-text">
+              <h2>云端同步目标</h2>
+              <p class="muted">所有对话在本地完成 AES-256-GCM 加密后增量传输，支持 NAS 与 GitHub 独立并行。</p>
+            </div>
+            <div class="header-controls">
+              <button class="btn btn-ghost" id="btnRepairPaths" title="跨不同 Windows 用户名同步后，若附件路径指向旧用户名，可一键无损重映射">
+                <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
+                </svg>
+                <span>修复本机文件路径</span>
+              </button>
+              <button class="btn btn-ghost" id="btnRefreshAll">
+                <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
+                  <path d="M21 3v5h-5" />
+                </svg>
+                <span>刷新状态</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="cloud-stack">
+            <!-- Private NAS Cloud Vault Card -->
+            <div class="card cloud-card" id="nasCloudCard">
+              <div class="cloud-card-head">
+                <div class="cloud-title-group">
+                  <div class="icon-tile" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="2" y="2" width="20" height="8" rx="2" ry="2" />
+                      <rect x="2" y="14" width="20" height="8" rx="2" ry="2" />
+                      <line x1="6" y1="6" x2="6.01" y2="6" />
+                      <line x1="6" y1="18" x2="6.01" y2="18" />
+                    </svg>
                   </div>
-                  <div class="muted small" id="nasCardDesc">
-                    局域网千兆直连 + 外网自动无缝切换，无 Base64 膨胀与限流，全量端到端加密。
+                  <div class="cloud-heading">
+                    <div class="cloud-title-row">
+                      <span class="cloud-title">私有 NAS 云盘同步</span>
+                      <span class="tag tag-neutral" id="nasCardBadge">未配置</span>
+                    </div>
+                    <div class="muted small" id="nasCardDesc">
+                      局域网千兆直连与外网自动无缝切换，无 Base64 膨胀与限流，全量端到端加密。
+                    </div>
                   </div>
+                </div>
+                <div class="cloud-card-actions" id="nasCardActions">
+                  <button class="btn btn-primary hidden" id="btnNasSyncNow">
+                    <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                      <path d="M3 3v5h5" />
+                      <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                      <path d="M16 16h5v5" />
+                    </svg>
+                    <span>立即同步</span>
+                  </button>
+                  <button class="btn btn-ghost hidden" id="btnNasDiff">
+                    <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="18" cy="18" r="3" />
+                      <circle cx="6" cy="6" r="3" />
+                      <path d="M13 6h3a2 2 0 0 1 2 2v7" />
+                      <path d="M11 18H8a2 2 0 0 1-2-2V9" />
+                    </svg>
+                    <span>差异对比</span>
+                  </button>
+                  <button class="btn btn-ghost" id="btnGotoNasSettings">
+                    <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="12" cy="12" r="3" />
+                      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                    </svg>
+                    <span>配置 NAS</span>
+                  </button>
                 </div>
               </div>
               <div class="cloud-meta hidden" id="nasCardMeta">
-                <span>线路：<strong id="nasMetaRoute">-</strong></span>
-                <span>NAS 对话：<strong id="nasMetaCount">0</strong> 个</span>
-                <span>上次同步：<strong id="nasMetaLastSync">尚未同步</strong></span>
+                <div class="meta-item"><span class="meta-k">当前线路</span><strong id="nasMetaRoute">-</strong></div>
+                <div class="meta-item"><span class="meta-k">NAS 对话</span><strong id="nasMetaCount">0</strong></div>
+                <div class="meta-item"><span class="meta-k">上次同步</span><strong id="nasMetaLastSync">尚未同步</strong></div>
               </div>
             </div>
-            <div class="cloud-card-actions" id="nasCardActions">
-              <button class="btn btn-primary hidden" id="btnNasSyncNow">🏠 立即 NAS 同步</button>
-              <button class="btn btn-ghost hidden" id="btnNasDiff">🔍 NAS 差异对比</button>
-              <button class="btn btn-ghost" id="btnGotoNasSettings">⚙️ 配置 NAS 云盘</button>
-            </div>
-          </div>
 
-          <!-- GitHub Private Repo Cloud Card -->
-          <div class="card cloud-card" id="githubCloudCard">
-            <div class="cloud-card-left">
-              <div class="cloud-title-row">
-                <span class="cloud-icon">☁️</span>
-                <div>
-                  <div class="cloud-title">
-                    GitHub 私有仓库云端同步
-                    <span class="tag tag-cloud" id="ghCardBadge">未配置</span>
+            <!-- GitHub Private Repo Cloud Card -->
+            <div class="card cloud-card" id="githubCloudCard">
+              <div class="cloud-card-head">
+                <div class="cloud-title-group">
+                  <div class="icon-tile" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
+                    </svg>
                   </div>
-                  <div class="muted small" id="ghCardDesc">
-                    跨网络（公司 ↔ 家里）无需同时开机、无需装 Git，本地加密后自动上传至你的私有仓库。
+                  <div class="cloud-heading">
+                    <div class="cloud-title-row">
+                      <span class="cloud-title">GitHub 私有仓库同步</span>
+                      <span class="tag tag-neutral" id="ghCardBadge">未配置</span>
+                    </div>
+                    <div class="muted small" id="ghCardDesc">
+                      跨网络异步冷备，无需装 Git，本地加密后自动存入你的私有仓库。
+                    </div>
                   </div>
+                </div>
+                <div class="cloud-card-actions" id="ghCardActions">
+                  <button class="btn btn-primary hidden" id="btnGithubSyncNow">
+                    <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                      <path d="M3 3v5h5" />
+                      <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                      <path d="M16 16h5v5" />
+                    </svg>
+                    <span>立即同步</span>
+                  </button>
+                  <button class="btn btn-ghost hidden" id="btnGithubDiff">
+                    <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="18" cy="18" r="3" />
+                      <circle cx="6" cy="6" r="3" />
+                      <path d="M13 6h3a2 2 0 0 1 2 2v7" />
+                      <path d="M11 18H8a2 2 0 0 1-2-2V9" />
+                    </svg>
+                    <span>差异对比</span>
+                  </button>
+                  <button class="btn btn-ghost" id="btnGotoGithubSettings">
+                    <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="12" cy="12" r="3" />
+                      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                    </svg>
+                    <span>配置 GitHub</span>
+                  </button>
                 </div>
               </div>
               <div class="cloud-meta hidden" id="ghCardMeta">
-                <span>仓库：<strong id="ghMetaRepo">-</strong></span>
-                <span>云端对话：<strong id="ghMetaCount">0</strong> 个</span>
-                <span>上次同步：<strong id="ghMetaLastSync">尚未同步</strong></span>
+                <div class="meta-item"><span class="meta-k">同步仓库</span><strong id="ghMetaRepo">-</strong></div>
+                <div class="meta-item"><span class="meta-k">云端对话</span><strong id="ghMetaCount">0</strong></div>
+                <div class="meta-item"><span class="meta-k">上次同步</span><strong id="ghMetaLastSync">尚未同步</strong></div>
               </div>
-            </div>
-            <div class="cloud-card-actions" id="ghCardActions">
-              <button class="btn btn-primary hidden" id="btnGithubSyncNow">☁️ 立即双向同步</button>
-              <button class="btn btn-ghost hidden" id="btnGithubDiff">🔍 云端差异对比</button>
-              <button class="btn btn-ghost" id="btnGotoGithubSettings">⚙️ 配置 GitHub 云端</button>
             </div>
           </div>
 
-          <div class="section-header">
-            <div>
+          <!-- Online Peers Section -->
+          <div class="section-header section-gap">
+            <div class="section-header-text">
               <h2>同账号在线终端</h2>
-              <p class="muted">当同一账号的其他电脑在局域网或同一中继上线时会自动出现在下方；也可直接通过上方 GitHub 私有仓库跨网同步。</p>
-            </div>
-            <div class="header-controls">
-              <button class="btn btn-ghost" id="btnRepairPaths">🔧 修复本机文件路径</button>
-              <button class="btn btn-ghost" id="btnRefreshAll">🔄 刷新状态</button>
+              <p class="muted">同账号的其他设备在局域网或同一中继上线时将自动出现在下方，可直接端到端同步。</p>
             </div>
           </div>
 
           <div class="peers-grid" id="peersGrid">
             <div class="empty-state" id="emptyPeersState">
-              <div class="empty-icon">🛰️</div>
-              <div class="empty-title">正在等待同账号的其他终端上线...</div>
+              <div class="empty-icon-wrap" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9" />
+                  <path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5" />
+                  <circle cx="12" cy="12" r="2" />
+                  <path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5" />
+                  <path d="M19.1 4.9C23 8.8 23 15.1 19.1 19" />
+                </svg>
+              </div>
+              <div class="empty-title">当前没有其他在线终端</div>
               <div class="empty-desc">
-                1. <strong>跨网络最推荐（公司 ↔ 家里）</strong>：点击上方「配置 GitHub 云端」，填入 Token 一键建私有仓库即可随时异步同步。<br/>
-                2. <strong>同局域网直连</strong>：两台电脑连同一 Wi-Fi 并登录相同账号，3 秒内自动发现。<br/>
-                3. <strong>自建中继模式</strong>：在「账号与设置」中填写同一公网中继地址。
+                可使用上方私有 NAS 云盘或 GitHub 私有仓库随时异步同步；若需点对点直连，请在两台同局域网设备开启局域网发现并登录同一账号。
               </div>
             </div>
           </div>
@@ -199,15 +337,51 @@
         <!-- TAB 2: Conversations & Diff -->
         <section class="tab-panel" id="tab-conversations">
           <div class="section-header">
-            <div>
-              <h2>聊天对话列表</h2>
-              <p class="muted" id="convSubTitle">显示本机 Antigravity 的所有历史对话；选择在线终端或 GitHub 云端可预览双向差异。</p>
+            <div class="section-header-text">
+              <h2>聊天对话</h2>
+              <p class="muted" id="convSubTitle">显示本机 Antigravity 的所有历史对话；选择目标后可预览双向差异。</p>
             </div>
             <div class="header-controls">
+              <div class="search-wrap">
+                <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="11" cy="11" r="8" />
+                  <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                </svg>
+                <input type="text" id="convSearchInput" class="search-input" placeholder="搜索标题或对话 ID..." />
+              </div>
               <select id="diffPeerSelect" class="select-input">
                 <option value="">仅查看本机对话</option>
               </select>
-              <button class="btn btn-ghost" id="btnRefreshConvs">🔄 重新扫描</button>
+              <button class="btn btn-ghost" id="btnRefreshConvs">
+                <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
+                  <path d="M21 3v5h-5" />
+                </svg>
+                <span>重新扫描</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Diff Action & Filter Bar (visible when comparing against a target) -->
+          <div class="diff-bar hidden" id="diffSummaryBar">
+            <div class="filter-pills" id="diffFilterPills">
+              <button class="filter-pill active" data-filter="all">全部 <span id="diffCountAll">0</span></button>
+              <button class="filter-pill" data-filter="changed">仅看差异 <span id="diffCountChanged">0</span></button>
+              <button class="filter-pill" data-filter="push">待推送 <span id="diffCountPush">0</span></button>
+              <button class="filter-pill" data-filter="pull">待拉取 <span id="diffCountPull">0</span></button>
+              <button class="filter-pill" data-filter="delete">待删除 <span id="diffCountDelete">0</span></button>
+            </div>
+            <div class="diff-bar-right">
+              <span class="tag tag-warn hidden" id="diffGuardTag">已触发防误删保护</span>
+              <button class="btn btn-primary btn-sm" id="btnSyncDiffTarget">
+                <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                  <path d="M3 3v5h5" />
+                  <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                  <path d="M16 16h5v5" />
+                </svg>
+                <span>立即同步此目标</span>
+              </button>
             </div>
           </div>
 
@@ -216,9 +390,9 @@
               <thead>
                 <tr>
                   <th>对话标题</th>
-                  <th style="width: 78px;">步数</th>
-                  <th style="width: 92px;">大小</th>
-                  <th style="width: 150px;">最后更新时间</th>
+                  <th style="width: 76px;">步数</th>
+                  <th style="width: 96px;">大小</th>
+                  <th style="width: 152px;">最后更新</th>
                   <th style="width: 118px;">同步状态</th>
                 </tr>
               </thead>
@@ -232,188 +406,344 @@
         <!-- TAB 3: Logs -->
         <section class="tab-panel" id="tab-logs">
           <div class="section-header">
-            <div>
-              <h2>实时同步日志</h2>
-              <p class="muted">记录设备发现、GitHub 云端加密传输、差异比对、安全备份与 SQLite 合并详情。</p>
+            <div class="section-header-text">
+              <h2>同步日志</h2>
+              <p class="muted">记录启动耗时、云端加密传输、差异比对、安全备份与数据库合并详情。</p>
             </div>
-            <button class="btn btn-ghost" id="btnClearLogs">🗑️ 清空日志</button>
+            <div class="header-controls">
+              <div class="filter-pills" id="logFilterPills">
+                <button class="filter-pill active" data-level="all">全部</button>
+                <button class="filter-pill" data-level="success">成功</button>
+                <button class="filter-pill" data-level="warn">警告</button>
+                <button class="filter-pill" data-level="error">错误</button>
+              </div>
+              <button class="btn btn-ghost" id="btnCopyLogs">
+                <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                </svg>
+                <span>复制日志</span>
+              </button>
+              <button class="btn btn-ghost" id="btnClearLogs">
+                <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="3 6 5 6 21 6" />
+                  <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                  <path d="M10 11v6M14 11v6" />
+                  <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+                </svg>
+                <span>清空</span>
+              </button>
+            </div>
           </div>
-          <div class="log-console" id="logConsole"></div>
+          <div class="log-console" id="logConsole">
+            <div class="log-empty" id="logEmptyState">暂无日志输出</div>
+          </div>
         </section>
 
         <!-- TAB 4: Settings -->
         <section class="tab-panel" id="tab-settings">
           <div class="section-header">
-            <div>
-              <h2>账号与同步设置</h2>
-              <p class="muted">修改后点击底部「💾 保存并上线」立即生效。</p>
+            <div class="section-header-text">
+              <h2>账号与设置</h2>
+              <p class="muted">修改完成后点击底部「保存并上线」或按 Ctrl + S 生效。</p>
             </div>
           </div>
 
-          <div class="settings-stack">
-            <div class="card">
-              <h3>1. 账号与身份（多台终端需填写完全一致的账号与密钥）</h3>
+          <div class="settings-stack" id="settingsForm">
+            <!-- 1. Account -->
+            <div class="card" id="settingsAccountCard">
+              <div class="card-section-head">
+                <div>
+                  <h3>账号与身份</h3>
+                  <p class="muted small">多台终端需填写完全一致的同步账号与同步密钥，用于派生端到端加密密钥。</p>
+                </div>
+              </div>
               <div class="form-grid">
-                <label>
-                  <span>同步账号 (Account ID)</span>
+                <label class="field">
+                  <span class="field-label">同步账号 (Account ID)</span>
                   <input type="text" id="cfgAccountId" placeholder="例如：user@example.com" />
                 </label>
-                <label>
-                  <span>同步密钥 (Sync Key)</span>
-                  <input type="password" id="cfgSyncKey" placeholder="用于端到端加密与鉴权" />
+                <label class="field">
+                  <span class="field-label">同步密钥 (Sync Key)</span>
+                  <div class="input-password-wrap">
+                    <input type="password" id="cfgSyncKey" placeholder="用于端到端加密与鉴权" />
+                    <button type="button" class="btn-eye" data-target="cfgSyncKey" aria-label="显示或隐藏密钥"></button>
+                  </div>
                 </label>
-                <label>
-                  <span>本机设备名称</span>
+                <label class="field">
+                  <span class="field-label">本机设备名称</span>
                   <input type="text" id="cfgDeviceName" placeholder="例如：家里台式机" />
                 </label>
               </div>
             </div>
 
-            <div class="card card-highlight-nas">
-              <h3>2. 私有 NAS 云盘同步（推荐 · 局域网千兆 / 国内高速直连）</h3>
-              <p class="muted small">
-                对接自建 <code>antigravity-nas-vault</code> 服务（源码见 <code>nas-server/docker-compose.yml</code>）。每次同步自动优先探活局域网地址并绕过系统代理；外出时无缝切换至外网地址。全程 AES-256-GCM 端到端加密，NAS 仅保存密文。
-              </p>
-              <div class="checkbox-row">
-                <label class="switch-label">
+            <!-- 2. Private NAS -->
+            <div class="card" id="settingsNasCard">
+              <div class="card-section-head">
+                <div>
+                  <h3>私有 NAS 云盘同步 <span class="tag tag-success-subtle">推荐</span></h3>
+                  <p class="muted small">
+                    对接自建 <code>antigravity-nas-vault</code> 服务。优先探活局域网并绕过代理，外出无缝切至外网；全程 AES-256-GCM 端到端加密。
+                  </p>
+                </div>
+                <label class="toggle" title="启用私有 NAS 云盘同步">
                   <input type="checkbox" id="cfgNasEnabled" />
-                  <span>启用私有 NAS 云盘同步</span>
+                  <span class="toggle-track"></span>
                 </label>
               </div>
-              <div class="form-grid">
-                <label>
-                  <span>局域网地址（在家直连优先，自动绕过代理）</span>
-                  <input type="text" id="cfgNasLanUrl" placeholder="http://192.168.31.2:19530" />
-                </label>
-                <label>
-                  <span>外网地址（可选，外出/公司自动切换）</span>
-                  <input type="text" id="cfgNasWanUrl" placeholder="https://sync.fortheemperor.work 或 http://服务器IP:19530" />
-                </label>
-                <label>
-                  <span>NAS 访问令牌 (Access Token)</span>
-                  <input type="password" id="cfgNasToken" placeholder="与服务端 ACCESS_TOKEN 一致" />
-                </label>
-              </div>
-              <div class="form-actions">
-                <button class="btn btn-ghost" id="btnTestNas">🔍 测试 NAS 连接</button>
-              </div>
-              <div class="gh-test-result hidden" id="nasTestResult"></div>
-              <div class="checkbox-col">
-                <label class="switch-label">
-                  <input type="checkbox" id="cfgNasAutoSync" />
-                  <span>每次启动软件时自动与 NAS 私有云盘同步一次</span>
-                </label>
+              <div class="settings-collapsible" id="nasSettingsBody">
+                <div class="form-grid">
+                  <label class="field">
+                    <span class="field-label">局域网地址（优先直连，自动绕过代理）</span>
+                    <input type="text" id="cfgNasLanUrl" placeholder="http://192.168.31.2:19530" />
+                  </label>
+                  <label class="field">
+                    <span class="field-label">外网地址（外出自动切换，可选）</span>
+                    <input type="text" id="cfgNasWanUrl" placeholder="https://sync.example.com 或 http://IP:19530" />
+                  </label>
+                  <label class="field">
+                    <span class="field-label">NAS 访问令牌 (Access Token)</span>
+                    <div class="input-password-wrap">
+                      <input type="password" id="cfgNasToken" placeholder="与服务端 ACCESS_TOKEN 一致" />
+                      <button type="button" class="btn-eye" data-target="cfgNasToken" aria-label="显示或隐藏令牌"></button>
+                    </div>
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button class="btn btn-ghost" id="btnTestNas">
+                    <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+                    </svg>
+                    <span>测试 NAS 连接</span>
+                  </button>
+                </div>
+                <div class="inline-result hidden" id="nasTestResult"></div>
+                <div class="toggle-list">
+                  <label class="toggle-row">
+                    <span>每次启动软件时自动与 NAS 私有云盘同步一次</span>
+                    <span class="toggle">
+                      <input type="checkbox" id="cfgNasAutoSync" />
+                      <span class="toggle-track"></span>
+                    </span>
+                  </label>
+                </div>
               </div>
             </div>
 
-            <div class="card card-highlight">
-              <h3>3. GitHub 私有仓库云端同步（可选 / 异地冷备）</h3>
-              <p class="muted small">
-                纯 HTTPS API 直连（免装 Git，自动兼容本机系统代理 / FlClash）。所有对话先在本地用上方「同步密钥」进行 AES-256-GCM 加密，再存入你的 GitHub 私有仓库。可与 NAS 私有云盘同时启用、账本互不干扰。
-              </p>
-              <div class="checkbox-row">
-                <label class="switch-label">
+            <!-- 3. GitHub Private Repo -->
+            <div class="card" id="settingsGithubCard">
+              <div class="card-section-head">
+                <div>
+                  <h3>GitHub 私有仓库同步 <span class="tag tag-neutral">异地冷备</span></h3>
+                  <p class="muted small">
+                    纯 HTTPS API 直连，兼容本机系统代理；本地加密后存入私有仓库，可与 NAS 并行运行且账本独立。
+                  </p>
+                </div>
+                <label class="toggle" title="启用 GitHub 私有仓库同步">
                   <input type="checkbox" id="cfgGithubEnabled" />
-                  <span>启用 GitHub 私有仓库云端同步</span>
+                  <span class="toggle-track"></span>
                 </label>
               </div>
-              <div class="form-grid">
-                <label>
-                  <span>GitHub Personal Access Token（需具备 repo 权限）</span>
-                  <input type="password" id="cfgGithubToken" placeholder="ghp_xxx 或 github_pat_xxx" />
-                </label>
-                <label>
-                  <span>私有同步仓库 (用户名/仓库名)</span>
-                  <input type="text" id="cfgGithubRepo" placeholder="例如：GUTS-ch/antigravity-chat-vault" />
-                </label>
-                <label>
-                  <span>分支名</span>
-                  <input type="text" id="cfgGithubBranch" value="main" placeholder="main" />
-                </label>
-              </div>
-              <div class="form-actions">
-                <button class="btn btn-ghost" id="btnTestGithub">🔍 测试连接</button>
-                <button class="btn btn-ghost" id="btnCreateGithubVault">✨ 一键创建私有同步仓库</button>
-              </div>
-              <div class="gh-test-result hidden" id="ghTestResult"></div>
-              <div class="checkbox-col">
-                <label class="switch-label">
-                  <input type="checkbox" id="cfgGithubAutoSync" />
-                  <span>每次启动软件时自动与 GitHub 云端同步一次</span>
-                </label>
+              <div class="settings-collapsible" id="githubSettingsBody">
+                <div class="form-grid">
+                  <label class="field">
+                    <span class="field-label">Personal Access Token（需具备 repo 权限）</span>
+                    <div class="input-password-wrap">
+                      <input type="password" id="cfgGithubToken" placeholder="ghp_xxx 或 github_pat_xxx" />
+                      <button type="button" class="btn-eye" data-target="cfgGithubToken" aria-label="显示或隐藏 Token"></button>
+                    </div>
+                  </label>
+                  <label class="field">
+                    <span class="field-label">私有仓库 (用户名/仓库名)</span>
+                    <input type="text" id="cfgGithubRepo" placeholder="例如：username/antigravity-chat-vault" />
+                  </label>
+                  <label class="field">
+                    <span class="field-label">分支名</span>
+                    <input type="text" id="cfgGithubBranch" value="main" placeholder="main" />
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button class="btn btn-ghost" id="btnTestGithub">
+                    <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+                    </svg>
+                    <span>测试连接</span>
+                  </button>
+                  <button class="btn btn-ghost" id="btnCreateGithubVault">
+                    <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M12 10v6M9 13h6" />
+                      <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+                    </svg>
+                    <span>一键创建私有仓库</span>
+                  </button>
+                </div>
+                <div class="inline-result hidden" id="ghTestResult"></div>
+                <div class="toggle-list">
+                  <label class="toggle-row">
+                    <span>每次启动软件时自动与 GitHub 云端同步一次</span>
+                    <span class="toggle">
+                      <input type="checkbox" id="cfgGithubAutoSync" />
+                      <span class="toggle-track"></span>
+                    </span>
+                  </label>
+                </div>
               </div>
             </div>
 
-            <div class="card">
-              <h3>4. 局域网发现与自建中继（可选）</h3>
+            <!-- 4. LAN & Relay -->
+            <div class="card" id="settingsNetworkCard">
+              <div class="card-section-head">
+                <div>
+                  <h3>局域网发现与自建中继</h3>
+                  <p class="muted small">同局域网设备免配置直连，或通过自建公网中继实现端到端发现与传输。</p>
+                </div>
+              </div>
               <div class="form-grid">
-                <label>
-                  <span>自建公网中继地址（可选，如 ws://你的服务器IP:19529）</span>
-                  <input type="text" id="cfgRelayUrl" placeholder="留空则不使用自建中继" />
+                <label class="field">
+                  <span class="field-label">自建公网中继地址（可选）</span>
+                  <input type="text" id="cfgRelayUrl" placeholder="例如：ws://服务器IP:19529，留空不使用" />
                 </label>
-                <label>
-                  <span>本机监听端口（默认 19527，请勿与中继端口 19529 相同）</span>
+                <label class="field">
+                  <span class="field-label">本机监听端口（默认 19527）</span>
                   <input type="number" id="cfgListenPort" value="19527" />
                 </label>
               </div>
-              <div class="checkbox-row">
-                <label class="switch-label">
-                  <input type="checkbox" id="cfgEnableLan" checked />
+              <div class="toggle-list">
+                <label class="toggle-row">
                   <span>开启局域网 UDP 自动发现（同 Wi-Fi / 路由器零配置直连）</span>
+                  <span class="toggle">
+                    <input type="checkbox" id="cfgEnableLan" checked />
+                    <span class="toggle-track"></span>
+                  </span>
                 </label>
               </div>
               <div class="relay-helper">
-                <div>
-                  <strong>内嵌中继服务器（用于局域网/异地组网）</strong>
-                  <div class="muted small">可在当前电脑一键启动中继服务（端口 19529），其他设备填写 ws://本机IP:19529 连接。</div>
+                <div class="relay-helper-text">
+                  <strong>内嵌中继服务器</strong>
+                  <div class="muted small">在本机启动中继服务（端口 19529），其他设备填写 ws://本机IP:19529 即可接入。</div>
                 </div>
                 <button class="btn btn-ghost" id="btnToggleRelay">启动本机中继</button>
               </div>
             </div>
 
-            <div class="card">
-              <h3>5. Antigravity 数据目录与同步策略</h3>
-              <div class="dir-row">
-                <input type="text" id="cfgDataDir" />
-                <button class="btn btn-ghost" id="btnChooseDir">浏览目录</button>
+            <!-- 5. Data Directory & Policy -->
+            <div class="card" id="settingsPolicyCard">
+              <div class="card-section-head">
+                <div>
+                  <h3>数据目录与同步策略</h3>
+                  <p class="muted small">指定 Antigravity 本地存储位置及冲突、删除、产物同步规则。</p>
+                </div>
               </div>
-              <div class="form-grid" style="margin-top: 12px;">
-                <label>
-                  <span>版本冲突策略</span>
+              <div class="dir-row">
+                <input type="text" id="cfgDataDir" placeholder="例如：C:\Users\用户名\.gemini\antigravity" />
+                <button class="btn btn-ghost" id="btnChooseDir">
+                  <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+                  </svg>
+                  <span>浏览</span>
+                </button>
+                <button class="btn btn-ghost" id="btnOpenDataDir" title="在资源管理器中打开目录">
+                  <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                    <polyline points="15 3 21 3 21 9" />
+                    <line x1="10" y1="14" x2="21" y2="3" />
+                  </svg>
+                  <span>打开目录</span>
+                </button>
+              </div>
+              <div class="form-grid" style="margin-top: 14px;">
+                <label class="field">
+                  <span class="field-label">版本冲突策略</span>
                   <select id="cfgConflictPolicy">
                     <option value="newest">自动保留最新版本（推荐）</option>
                     <option value="local">优先以本机为准</option>
-                    <option value="remote">优先以对端/云端为准</option>
+                    <option value="remote">优先以对端 / 云端为准</option>
                   </select>
                 </label>
               </div>
-              <div class="checkbox-col">
-                <label class="switch-label">
-                  <input type="checkbox" id="cfgSyncDeletes" checked />
-                  <span>同步删除：本地删除对话后，同步删除 NAS 云盘 / GitHub 仓库与其他终端的对应对话（删除前自动备份至 .sync_backups，含防误删保护）</span>
+              <div class="toggle-list">
+                <label class="toggle-row">
+                  <div>
+                    <div>同步删除</div>
+                    <div class="muted small">本地删除对话后同步删除云端与其他终端对应记录（删除前自动备份至 .sync_backups，内置防误删熔断）</div>
+                  </div>
+                  <span class="toggle">
+                    <input type="checkbox" id="cfgSyncDeletes" checked />
+                    <span class="toggle-track"></span>
+                  </span>
                 </label>
-                <label class="switch-label">
-                  <input type="checkbox" id="cfgAutoSync" />
-                  <span>检测到同账号局域网/中继终端首次上线时自动同步一次</span>
+                <label class="toggle-row">
+                  <span>检测到同账号局域网 / 中继终端首次上线时自动同步一次</span>
+                  <span class="toggle">
+                    <input type="checkbox" id="cfgAutoSync" />
+                    <span class="toggle-track"></span>
+                  </span>
                 </label>
-                <label class="switch-label">
-                  <input type="checkbox" id="cfgIncludeBrain" checked />
+                <label class="toggle-row">
                   <span>同步 brain/ 下的对话产物（Artifacts / 计划文档 / 附件）</span>
+                  <span class="toggle">
+                    <input type="checkbox" id="cfgIncludeBrain" checked />
+                    <span class="toggle-track"></span>
+                  </span>
                 </label>
-                <label class="switch-label">
-                  <input type="checkbox" id="cfgMinimizeToTray" checked />
-                  <span>关闭窗口时最小化到系统托盘，保持后台在线同步</span>
+                <label class="toggle-row">
+                  <span>关闭窗口时最小化到系统托盘，保持后台常驻</span>
+                  <span class="toggle">
+                    <input type="checkbox" id="cfgMinimizeToTray" checked />
+                    <span class="toggle-track"></span>
+                  </span>
                 </label>
               </div>
             </div>
+          </div>
 
-            <div class="settings-footer">
-              <button class="btn btn-primary" id="btnSaveSettings">💾 保存并上线</button>
-              <button class="btn btn-danger" id="btnStopNode">⏹️ 下线断开</button>
+          <!-- Sticky Settings Footer -->
+          <div class="settings-sticky-bar" id="settingsStickyBar">
+            <div class="sticky-left">
+              <span class="dirty-badge hidden" id="settingsDirtyBadge">
+                <span class="dot warn"></span>
+                <span>有未保存的修改</span>
+              </span>
+              <button class="btn btn-ghost hidden" id="btnResetSettings">放弃修改</button>
+            </div>
+            <div class="sticky-right">
+              <button class="btn btn-danger" id="btnStopNode">
+                <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+                  <line x1="12" y1="2" x2="12" y2="12" />
+                </svg>
+                <span>下线断开</span>
+              </button>
+              <button class="btn btn-primary" id="btnSaveSettings">
+                <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="20 6 9 17 4 12" />
+                </svg>
+                <span>保存并上线</span>
+              </button>
             </div>
           </div>
         </section>
       </main>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
+  <!-- In-App Modal Dialog -->
+  <div class="modal-overlay hidden" id="modalOverlay" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modalTitle">提示</h3>
+        <button class="btn btn-ghost btn-icon btn-sm" id="btnModalClose" aria-label="关闭">
+          <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-footer" id="modalFooter"></div>
     </div>
   </div>
 

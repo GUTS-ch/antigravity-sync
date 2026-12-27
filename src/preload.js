@@ -10,6 +10,8 @@ contextBridge.exposeInMainWorld('agySync', {
   syncAll: () => ipcRenderer.invoke('sync-all'),
   repairLocalPaths: () => ipcRenderer.invoke('repair-local-paths'),
   chooseDataDir: () => ipcRenderer.invoke('choose-data-dir'),
+  openPath: (targetPath) => ipcRenderer.invoke('open-path', targetPath),
+  setTheme: (theme) => ipcRenderer.invoke('set-theme', theme),
   toggleEmbeddedRelay: (opts) => ipcRenderer.invoke('toggle-embedded-relay', opts),
   githubTestConnection: (cfg) => ipcRenderer.invoke('github-test-connection', cfg),
   githubCreateVault: (opts) => ipcRenderer.invoke('github-create-vault', opts),

@@ -1,6 +1,6 @@
 {
   "name": "antigravity-sync",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Antigravity 多终端聊天文件一键同步软件（私有 NAS 云盘同步 + GitHub 私有仓库端到端加密云同步 + 局域网/中继双模发现）",
   "main": "src/main.js",
   "scripts": {
@@ -8,7 +8,9 @@
     "relay": "node relay-server/server.js",
     "nas-server": "node nas-server/server.js",
     "test": "node test/path-rewriter.test.js && node test/e2e-sync.test.js && node test/github-sync.test.js && node test/v130-incremental.test.js && node test/nas-sync.test.js",
-    "build:win": "electron-builder --win portable --x64",
+    "build:win": "electron-builder --win nsis portable --x64",
+    "build:setup": "electron-builder --win nsis --x64",
+    "build:portable": "electron-builder --win portable --x64",
     "build:dir": "electron-builder --win dir --x64"
   },
   "dependencies": {
@@ -22,6 +24,7 @@
     "appId": "com.antigravity.chatsync",
     "productName": "Antigravity Sync",
     "electronDist": "node_modules/electron/dist",
+    "afterPack": "scripts/afterPack.js",
     "directories": {
       "output": "dist"
     },
@@ -38,11 +41,29 @@
       "signExecutable": false,
       "target": [
         {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
           "target": "portable",
           "arch": ["x64"]
         }
-      ],
-      "artifactName": "Antigravity-Sync-${version}-Portable.exe"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "allowToChangeInstallationDirectory": true,
+      "differentialPackage": false,
+      "include": "build/installer.nsh",
+      "installerLanguages": ["zh_CN", "en_US"],
+      "language": "2052",
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "Antigravity-Sync-${version}-Setup.exe"
     },
     "portable": {
       "artifactName": "Antigravity-Sync-${version}-Portable.exe"

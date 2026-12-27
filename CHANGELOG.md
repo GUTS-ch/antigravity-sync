@@ -1,5 +1,27 @@
 # Changelog
 
+## [v1.5.0] - 2026-12-27
+### Changed
+- **Antigravity 极简视觉重构** (`src/renderer/index.html`, `src/renderer/styles.css`, `src/renderer/app.js`, `src/main.js`)：
+  - 彻底移除深蓝底色与蓝紫/蓝绿渐变卡片与按钮，统一采用 Antigravity 风格中性深色（支持顶栏一键切换深色/浅色外观）与 Windows 一体化标题栏（`titleBarOverlay`）。
+  - 规范全应用圆角体系：`6px`（标签/徽章/代码片段）、`8px`（全部按钮/输入框/导航项/图标底块）、`12px`（卡片/表格/弹窗/日志区）。
+  - 全面移除所有 Emoji，替换为统一 `1.75px` 描边的简约线性 SVG 图标与旋转加载态。
+  - 修复按钮文字在窄宽或长副标题挤压下折行的问题（全站按钮强制单行 `white-space: nowrap; flex-shrink: 0` + 弹性头部布局）。
+- **交互体验升级** (`src/renderer/app.js`, `src/main.js`, `src/preload.js`)：
+  - 用非阻塞右下角 Toast 通知与内置结构化弹窗替换全部原生阻塞 `alert()`（路径修复带确认提示、4 项指标卡片与一键打开目录，「下线断开」增加二次确认）。
+  - 聊天对话页新增标题/ID 实时搜索、点击复制对话 ID、差异状态筛选条（全部 / 仅看差异 / 待推送 / 待拉取 / 待删除）以及差异页直达「同步差异」按钮。
+  - 日志页新增级别筛选（全部 / 成功 / 警告 / 错误）、一键复制日志与 500 行 DOM 上限保护。
+  - 设置页升级为自定义扁平开关、密钥/Token 明文切换眼睛图标、底部悬浮保存条（含未保存修改提示、放弃修改与 `Ctrl+S` 快捷保存）及「打开目录」快捷按钮。
+
+### Performance
+- **冷启动与大目录扫描大幅提速** (`src/main.js`, `src/core/syncNode.js`, `src/core/antigravityStore.js`, `src/core/crypto.js`, `src/configStore.js`)：
+  - 消除启动时主线程连续两次同步全量扫描 `brain/`（数千文件）的阻塞问题：首屏仅用 ~10ms 读取摘要库 + 持久化 UI 缓存（`manifest-cache.json`）立即渲染，完整 `brain/` 校验改为 `fs.promises` 并发异步后台索引。
+  - 密钥派生 `scrypt` 改为异步线程池执行；文件监听 `fs.watch` 改为按变动文件名做 O(1) 单条对话增量刷新，不再因日常聊天写入触发全量重扫。
+  - 剪枝 `.system_generated/logs/chunks` 目录遍历并缓存 `.pbtxt` 归一化哈希；配置文件增加 `mtime` 内存缓存；日志页新增 `[启动性能]` 耗时记录。
+- **Windows 打包瘦身与中文向导安装版** (`scripts/afterPack.js`, `build/installer.nsh`, `package.json`)：
+  - 打包钩子自动裁剪 50+ 无用 Chromium 语言包（保留 `zh-CN` / `en-US`）与 `11.7 MB` 冗余许可文件，解压体积直降 **52.42 MB**（便携版体积降至 `73.34 MB`）。
+  - 新增标准中文向导安装版 `Antigravity-Sync-1.5.0-Setup.exe`（`oneClick: false` + `allowToChangeInstallationDirectory: true` + `differentialPackage: false`）：支持自选任意盘符安装目录、不向 C 盘写入 80 MB 更新器缓存副本，彻底告别单文件便携版每次启动 5–8 秒解压与托盘二次唤醒重解压。
+
 ## [v1.4.0] - 2026-12-24
 ### Added
 - **私有 NAS 云盘同步引擎（`NasCloudSync`）** (`src/core/nasSync.js`, `src/main.js`, `src/preload.js`, `src/renderer/`)：

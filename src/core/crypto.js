@@ -35,6 +35,39 @@ function deriveAccountKeys(accountId, syncKey) {
   return result;
 }
 
+function deriveAccountKeysAsync(accountId, syncKey) {
+  const normAccount = String(accountId || '').trim().toLowerCase();
+  const normKey = String(syncKey || '');
+  if (!normAccount || !normKey) {
+    return Promise.reject(new Error('账号和同步密钥不能为空'));
+  }
+
+  const cacheKey = `${normAccount}\0${normKey}`;
+  if (keyCache.has(cacheKey)) {
+    return Promise.resolve(keyCache.get(cacheKey));
+  }
+
+  const salt = crypto.createHash('sha256').update(`agy-sync-v1:${normAccount}`).digest();
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(normKey, salt, 64, { N: 16384, r: 8, p: 1 }, (err, master) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      const aesKey = master.subarray(0, 32);
+      const authKey = master.subarray(32, 64);
+      const accountToken = crypto
+        .createHmac('sha256', authKey)
+        .update(`token:${normAccount}`)
+        .digest('hex')
+        .slice(0, 32);
+      const result = { accountToken, aesKey, authKey };
+      keyCache.set(cacheKey, result);
+      resolve(result);
+    });
+  });
+}
+
 /**
  * Encrypt arbitrary Buffer with AES-256-GCM.
  * Output format: [12-byte IV][16-byte AuthTag][Ciphertext]
@@ -98,6 +131,7 @@ function sha256File(filePath) {
 
 module.exports = {
   deriveAccountKeys,
+  deriveAccountKeysAsync,
   encryptBuffer,
   decryptBuffer,
   encryptJSON,

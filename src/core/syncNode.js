@@ -8,6 +8,7 @@ const crypto = require('node:crypto');
 const WebSocket = require('ws');
 const {
   deriveAccountKeys,
+  deriveAccountKeysAsync,
   encryptBuffer,
   decryptBuffer,
   encryptJSON,
@@ -17,7 +18,10 @@ const {
 } = require('./crypto');
 const {
   getDefaultDataDir,
+  scanSingleConversation,
   scanConversations,
+  scanConversationsFast,
+  scanConversationsAsync,
   exportConversationBundle,
   importConversationBundle,
 } = require('./antigravityStore');
@@ -161,12 +165,31 @@ class SyncNode extends EventEmitter {
     this.autoSyncTimers = new Map();
     this.fsWatchers = [];
     this.localChangeTimer = null;
+    this.pendingChangedIds = new Set();
+    this.pendingFullRescan = false;
     this.lastLocalManifest = [];
+    this._scanInFlight = null;
   }
 
   log(level, message) {
     const entry = { ts: Date.now(), level, message };
     this.emit('log', entry);
+  }
+
+  getCachedLocalManifest() {
+    return this.lastLocalManifest;
+  }
+
+  getFastManifest(cachedMetaMap = null) {
+    this.lastLocalManifest = scanConversationsFast(
+      this.config.dataDir,
+      {
+        includeBrain: this.config.includeBrain,
+        skipLogs: this.config.skipLogs,
+      },
+      cachedMetaMap
+    );
+    return this.lastLocalManifest;
   }
 
   getLocalManifest() {
@@ -175,6 +198,30 @@ class SyncNode extends EventEmitter {
       skipLogs: this.config.skipLogs,
     });
     return this.lastLocalManifest;
+  }
+
+  refreshLocalManifestAsync() {
+    if (this._scanInFlight) {
+      return this._scanInFlight;
+    }
+    const opts = {
+      includeBrain: this.config.includeBrain,
+      skipLogs: this.config.skipLogs,
+    };
+    const dataDir = this.config.dataDir;
+    const p = scanConversationsAsync(dataDir, opts)
+      .then((manifest) => {
+        this.lastLocalManifest = manifest;
+        this.emit('local-changed', manifest);
+        return manifest;
+      })
+      .finally(() => {
+        if (this._scanInFlight === p) {
+          this._scanInFlight = null;
+        }
+      });
+    this._scanInFlight = p;
+    return p;
   }
 
   getOnlinePeers() {
@@ -264,7 +311,7 @@ class SyncNode extends EventEmitter {
     this.autoSyncTimers.set(peerId, timer);
   }
 
-  async start(newConfig = null) {
+  async start(newConfig = null, startOpts = {}) {
     if (this.running) {
       await this.stop();
     }
@@ -272,10 +319,10 @@ class SyncNode extends EventEmitter {
       this.config = { ...this.config, ...newConfig };
     }
 
-    this.keys = deriveAccountKeys(this.config.accountId, this.config.syncKey);
+    this.keys = await deriveAccountKeysAsync(this.config.accountId, this.config.syncKey);
     this.running = true;
 
-    this.getLocalManifest();
+    this.getFastManifest(startOpts.cachedMetaMap || null);
     await this._startHttpServer();
 
     if (this.config.enableLanDiscovery) {
@@ -293,6 +340,10 @@ class SyncNode extends EventEmitter {
       `同步节点已上线 | 设备: ${this.config.deviceName} | 本机端口: ${this.actualPort} | 本地对话: ${this.lastLocalManifest.length} 个`
     );
     this.emit('status-changed', this.getStatus());
+
+    if (!startOpts.skipInitialAsyncScan) {
+      this.refreshLocalManifestAsync().catch(() => {});
+    }
   }
 
   async stop() {
@@ -726,31 +777,85 @@ class SyncNode extends EventEmitter {
       path.join(this.config.dataDir, 'annotations'),
     ];
 
-    const triggerLocalChanged = () => {
-      if (!this.running) return;
-      if (this.localChangeTimer) clearTimeout(this.localChangeTimer);
-      this.localChangeTimer = setTimeout(() => {
-        this.localChangeTimer = null;
-        const manifest = this.getLocalManifest();
-        this.emit('local-changed', manifest);
+    const extractConvId = (filename) => {
+      if (!filename || typeof filename !== 'string') return null;
+      const base = path.basename(filename);
+      if (base.endsWith('.db-wal')) return base.slice(0, -7);
+      if (base.endsWith('.db-shm')) return base.slice(0, -7);
+      if (base.endsWith('.db')) return base.slice(0, -3);
+      if (base.endsWith('.pbtxt')) return base.slice(0, -6);
+      return null;
+    };
 
-        // Notify relay of updated conversation count (do NOT auto-trigger sync loop on file change)
-        if (this.relayWs && this.relayWs.readyState === 1) {
-          this.relayWs.send(
-            JSON.stringify({
-              type: 'status_update',
-              conversationCount: manifest.length,
-              deviceName: this.config.deviceName,
-            })
-          );
-        }
+    const notifyRelayCount = (manifest) => {
+      if (this.relayWs && this.relayWs.readyState === 1) {
+        this.relayWs.send(
+          JSON.stringify({
+            type: 'status_update',
+            conversationCount: manifest.length,
+            deviceName: this.config.deviceName,
+          })
+        );
+      }
+    };
+
+    const triggerLocalChanged = (filename) => {
+      if (!this.running) return;
+      const convId = extractConvId(filename);
+      if (convId && /^[a-zA-Z0-9_-]+$/.test(convId)) {
+        this.pendingChangedIds.add(convId);
+      } else {
+        this.pendingFullRescan = true;
+      }
+
+      if (this.localChangeTimer) clearTimeout(this.localChangeTimer);
+      this.localChangeTimer = setTimeout(async () => {
+        this.localChangeTimer = null;
+        const ids = [...this.pendingChangedIds];
+        const needFull =
+          this.pendingFullRescan ||
+          ids.length === 0 ||
+          ids.length > 8 ||
+          this.lastLocalManifest.length === 0 ||
+          this.lastLocalManifest.some((m) => m.isQuickEstimate);
+        this.pendingChangedIds.clear();
+        this.pendingFullRescan = false;
+
+        try {
+          if (!needFull) {
+            const opts = {
+              includeBrain: this.config.includeBrain,
+              skipLogs: this.config.skipLogs,
+            };
+            const map = new Map(this.lastLocalManifest.map((m) => [m.conversationId, m]));
+            for (const id of ids) {
+              const updated = scanSingleConversation(this.config.dataDir, id, opts);
+              if (updated) {
+                map.set(id, updated);
+              } else {
+                map.delete(id);
+              }
+            }
+            const nextManifest = [...map.values()].sort(
+              (a, b) => (b.lastModifiedMs || 0) - (a.lastModifiedMs || 0)
+            );
+            this.lastLocalManifest = nextManifest;
+            this.emit('local-changed', nextManifest);
+            notifyRelayCount(nextManifest);
+          } else {
+            const manifest = await this.refreshLocalManifestAsync();
+            notifyRelayCount(manifest);
+          }
+        } catch {}
       }, 4500);
     };
 
     for (const dir of dirsToWatch) {
       if (fs.existsSync(dir)) {
         try {
-          const watcher = fs.watch(dir, { persistent: false }, () => triggerLocalChanged());
+          const watcher = fs.watch(dir, { persistent: false }, (_evt, filename) =>
+            triggerLocalChanged(filename)
+          );
           this.fsWatchers.push(watcher);
         } catch {}
       }
